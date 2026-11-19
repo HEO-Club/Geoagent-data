@@ -234,6 +234,15 @@ def test_artifacts_drop_local_paths(tmp_path: Path) -> None:
             artifacts={
                 "image_id": "img_keep",
                 "image_path": str(tmp_path / "session" / "images" / "img_keep.png"),
+                "image_ids": ["img_keep", "img_keep_2"],
+                "images": {
+                    "img_keep": str(tmp_path / "session" / "images" / "img_keep.png"),
+                    "img_keep_2": str(tmp_path / "session" / "images" / "img_keep_2.png"),
+                },
+                "nested": {
+                    "preview_path": str(tmp_path / "session" / "preview.png"),
+                    "result_id": "result_keep",
+                },
             },
         )
 
@@ -243,5 +252,10 @@ def test_artifacts_drop_local_paths(tmp_path: Path) -> None:
         {"purpose": "增强", "image": "img_keep"},
     )
     assert payload["ok"] is True
-    assert payload["artifacts"] == {"image_id": "img_keep"}
+    assert payload["artifacts"] == {
+        "image_id": "img_keep",
+        "image_ids": ["img_keep", "img_keep_2"],
+        "images": {},
+        "nested": {"result_id": "result_keep"},
+    }
     assert "image_path" not in payload["artifacts"]

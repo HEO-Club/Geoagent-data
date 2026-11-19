@@ -25,6 +25,9 @@ from tool._http_safety import (
     PublicHttpRedirectHandler,
     UnsafeHttpUrlError,
     require_public_http_url,
+    require_public_page_url,
+    PublicPageHTTPHandler,
+    PublicPageHTTPSHandler,
 )
 from tool.contract import Observation, RuntimeContext
 
@@ -203,7 +206,7 @@ class HttpVideoFetcher:
                 "ALLOW_REAL_TOOL_API=false，禁止下载远程视频",
             )
         try:
-            require_public_http_url(url)
+            require_public_page_url(url)
         except UnsafeHttpUrlError as exc:
             raise ExtractInputError(str(exc), "unsafe_url") from exc
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -211,10 +214,15 @@ class HttpVideoFetcher:
             return dest
         request = urllib.request.Request(url, method="GET")
         request.add_header("User-Agent", self.user_agent)
-        opener = urllib.request.build_opener(PublicHttpRedirectHandler())
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
+            PublicHttpRedirectHandler(validator=require_public_page_url))
         try:
             with opener.open(request, timeout=self.timeout_sec) as response:
-                require_public_http_url(str(response.geturl() or url))
+                require_public_page_url(str(response.geturl() or url))
+                content_type = str(response.headers.get('Content-Type', '')).lower()
+                if 'text/html' in content_type or 'application/xhtml' in content_type:
+                    raise ExtractInputError('链接返回播放网页而不是视频文件；请提供合法可下载的媒体URL或本地视频', 'unsupported_media')
                 body = _read_limited(response, self.max_bytes)
         except urllib.error.URLError as exc:
             raise ExtractInputError(

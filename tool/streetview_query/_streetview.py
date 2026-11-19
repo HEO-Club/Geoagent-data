@@ -610,7 +610,14 @@ def execute_capture(
             pano=pano,
             perspective=perspective,
         )
-        _discard_captured_image(ctx, image_id, path)
+        try:
+            # Trusted transport hook, never supplied by Tool inputs. Encode while
+            # pixels exist, then delete even if delivery preparation fails.
+            consumer = ctx.extras.get('_streetview_image_consumer') if ctx is not None else None
+            if callable(consumer):
+                consumer(image_id)
+        finally:
+            _discard_captured_image(ctx, image_id, path)
         return observation
     except StreetviewInputError as exc:
         return _fail(str(exc), exc.error_code)
@@ -1995,16 +2002,24 @@ def _http_bytes(
     request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
     for key, value in headers.items():
         request.add_header(key, value)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            return response.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}: {detail[:200]}") from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(f"{error_prefix} 网络失败: {exc.reason}") from exc
-    except (TimeoutError, OSError) as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
+    # Read-only lookup/download: one bounded retry for transient transport/5xx.
+    # Never retry authentication, quota or permission errors, or bypass TLS.
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=min(timeout_sec, 15.0)) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            if attempt == 0 and exc.code in {502, 503, 504}:
+                exc.close()
+                continue
+            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else ''
+            exc.close()
+            raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}: {detail[:200]}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt == 1:
+                reason = getattr(exc, 'reason', exc)
+                raise EngineUnavailableError(
+                    f"{error_prefix} 网络失败（已重试一次）: {type(reason).__name__}") from exc
 
 def _append_query(endpoint: str, query: str) -> str:
     separator = "&" if urllib.parse.urlparse(endpoint).query else "?"

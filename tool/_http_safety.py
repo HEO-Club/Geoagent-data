@@ -3,10 +3,110 @@
 from __future__ import annotations
 
 import ipaddress
+import http.client
+import json
+import os
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+_DOH_CACHE: dict[str, tuple[float, set[str]]] = {}
+_FAKE_IP = ipaddress.ip_network('198.18.0.0/15')
+
+
+def _doh_addresses(host: str) -> set[str]:
+    """Resolve public names independently of TUN Fake-IP; never trust its IPs.
+
+    Only a fixed authenticated HTTPS resolver is used. Returned addresses still
+    pass the same public-IP checks, and the HTTP transport pins those addresses.
+    """
+    cached = _DOH_CACHE.get(host)
+    if cached and cached[0] > time.monotonic():
+        return set(cached[1])
+    query = urllib.parse.urlencode({'name': host, 'type': 'A'})
+    request = urllib.request.Request('https://cloudflare-dns.com/dns-query?' + query,
+                                     headers={'Accept': 'application/dns-json'})
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(request, timeout=8) as response:
+            data = json.loads(response.read(65537))
+        addresses = {str(row['data']) for row in data.get('Answer', []) if row.get('type') in (1, 28)}
+        if data.get('Status') != 0 or not addresses or any(not _is_public_address(a) for a in addresses):
+            raise ValueError('non-public or empty DNS answer')
+    except Exception as exc:
+        raise UnsafeHttpUrlError('独立公网 DNS 解析失败；未放行虚拟/私网地址') from exc
+    if len(_DOH_CACHE) >= 128:
+        _DOH_CACHE.clear()
+    _DOH_CACHE[host] = (time.monotonic() + 60, addresses)
+    return addresses
+
+
+def _page_addresses(host: str, port: int) -> set[str]:
+    addresses = _resolved_addresses(host, port)
+    enabled = os.environ.get('WEB_PAGE_PUBLIC_DNS_FALLBACK', '').lower() in {'true', '1', 'yes'}
+    try:
+        ipaddress.ip_address(host)
+        literal = True
+    except ValueError:
+        literal = False
+    # No fallback for private, mixed public/private, loopback, or IP-literal URLs.
+    if enabled and not literal and addresses and all(ipaddress.ip_address(a) in _FAKE_IP for a in addresses):
+        return _doh_addresses(host)
+    return addresses
+
+
+def require_public_page_url(url: str) -> str:
+    """Page-only Fake-IP compatibility; generic URL validation stays strict."""
+    _validate_url(url, resolver=_page_addresses)
+    return url
+
+
+def _pinned_connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    host, port = address
+    addresses = _page_addresses(host, port)
+    if not addresses or any(not _is_public_address(a) for a in addresses):
+        raise UnsafeHttpUrlError('连接目标不是公网地址')
+    last = None
+    deadline = time.monotonic() + (float(timeout) if isinstance(timeout, (float, int)) else 30.0)
+    ordered = sorted(addresses)
+    for index, ip in enumerate(ordered):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            return socket.create_connection((ip, port), remaining / (len(ordered) - index), source_address)
+        except OSError as exc:
+            last = exc
+    raise last or OSError('public connection failed')
+
+
+class PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _pinned_connect
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _pinned_connect
+
+
+class PublicPageHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        require_public_page_url(request.full_url)
+        return self.do_open(PinnedHTTPConnection, request)
+
+
+class PublicPageHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        require_public_page_url(request.full_url)
+        # HTTPSConnection retains the original hostname for SNI/certificate checks.
+        return self.do_open(PinnedHTTPSConnection, request, context=self._context)
 
 
 class UnsafeHttpUrlError(ValueError):
@@ -21,6 +121,11 @@ def require_public_http_url(url: str) -> str:
     Redirect handlers must call this function again for every new target.
     """
 
+    _validate_url(url, resolver=_resolved_addresses)
+    return url
+
+
+def _validate_url(url: str, *, resolver) -> None:
     try:
         parsed = urllib.parse.urlsplit(url)
         port = parsed.port
@@ -37,13 +142,12 @@ def require_public_http_url(url: str) -> str:
     if lowered == "localhost" or lowered.endswith((".localhost", ".local")):
         raise UnsafeHttpUrlError("URL 不允许访问本机或局域网主机")
 
-    addresses = _resolved_addresses(host, port or (443 if parsed.scheme.lower() == "https" else 80))
+    addresses = resolver(host, port or (443 if parsed.scheme.lower() == "https" else 80))
     if not addresses:
         raise UnsafeHttpUrlError("URL 主机没有可用地址")
     unsafe = sorted(address for address in addresses if not _is_public_address(address))
     if unsafe:
         raise UnsafeHttpUrlError(f"URL 解析到非公网地址: {', '.join(unsafe)}")
-    return url
 
 
 def _resolved_addresses(host: str, port: int) -> set[str]:
@@ -68,9 +172,10 @@ def _is_public_address(raw: str) -> bool:
 class PublicHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Revalidate every redirect and cap the redirect chain."""
 
-    def __init__(self, max_redirects: int = 5) -> None:
+    def __init__(self, max_redirects: int = 5, *, validator=None) -> None:
         super().__init__()
         self._max_redirects = max_redirects
+        self._validator = validator
 
     def redirect_request(  # type: ignore[no-untyped-def]
         self,
@@ -90,7 +195,7 @@ class PublicHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
                 headers,
                 fp,
             )
-        require_public_http_url(str(newurl))
+        (self._validator or require_public_http_url)(str(newurl))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 

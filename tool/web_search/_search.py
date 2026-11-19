@@ -263,6 +263,15 @@ def _run_search(
         return _fail(str(exc), exc.error_code)
 
     results = _normalize_results(payload, top_k=top_k)
+    # A search handle must survive intervening page/map calls and later searches.
+    # Keep first-search ws_1 compatibility, but never reuse it for another URL.
+    if ctx is not None:
+        generation = ctx.extras.get('_web_search_generation', 0) + 1
+        ctx.extras['_web_search_generation'] = generation
+        registry = ctx.extras.setdefault('_web_search_results', {})
+        for rank, row in enumerate(results, 1):
+            row['result_id'] = f'ws_{rank}' if generation == 1 else f'ws_{generation}_{rank}'
+            registry[row['result_id']] = dict(row)
     applied: dict[str, Any] = {
         "engine": engine_name,
         "query": assembled,
@@ -629,22 +638,27 @@ def _http_json(
     request = urllib.request.Request(url, method="GET")
     for key, value in headers.items():
         request.add_header(key, value)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            raw = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise EngineUnavailableError(
-            f"{error_prefix} HTTP {exc.code}: {detail[:200]}",
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(
-            f"{error_prefix} 网络失败: {exc.reason}",
-        ) from exc
-    except (json.JSONDecodeError, TimeoutError, OSError) as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
+    # One bounded retry for transport failures only; never retry auth/quota or
+    # empty-result responses. Repeating a search may consume provider credits.
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(request, timeout=min(timeout_sec, 30)) as response:
+                raw = json.loads(response.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}（检查权限/额度或服务状态）") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt == 1:
+                raise EngineUnavailableError(f"{error_prefix} 网络失败（已重试一次）: {type(exc).__name__}") from exc
+        except json.JSONDecodeError as exc:
+            raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON") from exc
     if isinstance(raw, dict) and raw.get("error"):
-        raise EngineUnavailableError(f"{error_prefix} 失败: {raw['error']}")
+        empty = raw.get('error') in {
+            "Google hasn't returned any results for this query.",
+            "Baidu hasn't returned any results for this query.",
+        }
+        if not empty or raw.get('search_metadata', {}).get('status') == 'Error':
+            raise EngineUnavailableError(f"{error_prefix} 失败: {raw['error']}")
     return raw
 
 def _append_query(endpoint: str, query: str) -> str:

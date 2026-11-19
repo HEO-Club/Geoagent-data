@@ -30,6 +30,7 @@ _TOP_K_MIN = 1
 _TOP_K_MAX = 50
 _PROVIDER_AMAP = "amap"
 _PROVIDER_NOMINATIM = "nominatim"
+_PROVIDER_SERPAPI = "serpapi_maps"
 _CRS_GCJ02 = "gcj02"
 _CRS_WGS84 = "wgs84"
 _DIRECTION_FORWARD = "forward"
@@ -188,8 +189,51 @@ class AmapGeocodeProvider:
         status = raw.get("status")
         if str(status) != "1":
             info = raw.get("info") or raw.get("infocode") or "unknown"
-            raise EngineUnavailableError(f"{error_prefix} 失败: {info}")
+            raise EngineUnavailableError(f"{error_prefix} 失败: {info}（infocode={raw.get('infocode', 'unknown')}；海外查询请使用全球后端）")
         return raw
+
+
+class SerpApiMapsGeocodeProvider:
+    """Global place lookup, not a street-view session or camera-point verifier."""
+
+    name = _PROVIDER_SERPAPI
+    crs = _CRS_WGS84
+
+    def __init__(self, *, api_key: str, timeout_sec: float):
+        self._api_key = api_key
+        self._timeout_sec = timeout_sec
+
+    def lookup(self, request: GeocodeRequest) -> dict[str, Any]:
+        from tool.web_search._search import _http_json as search_json, EngineUnavailableError as SearchError
+        if request.direction == _DIRECTION_REVERSE:
+            raise EngineUnavailableError('serpapi_maps 仅支持地名查询；逆地理编码请配置 Nominatim 后端', 'unsupported_direction')
+        query = request.query + (f', {request.city}' if request.city else '')
+        params = {'engine': 'google_maps', 'type': 'search', 'q': query, 'hl': 'en', 'api_key': self._api_key}
+        url = 'https://serpapi.com/search.json?' + urllib.parse.urlencode(params)
+        try:
+            raw = search_json(url, headers={'Accept': 'application/json'}, timeout_sec=self._timeout_sec, error_prefix='SerpAPI Maps')
+        except SearchError as exc:
+            raise EngineUnavailableError(str(exc)) from exc
+        if not isinstance(raw, dict):
+            raise EngineUnavailableError('SerpAPI Maps 回执不是 JSON 对象')
+        place = raw.get('place_results')
+        local = raw.get('local_results')
+        rows = ([place] if isinstance(place, dict) else []) + (local if isinstance(local, list) else [])
+        results = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            gps = row.get('gps_coordinates') or {}
+            lat, lon = _as_float(gps.get('latitude')), _as_float(gps.get('longitude'))
+            if lat is None or lon is None or abs(lat) > 90 or abs(lon) > 180 or not row.get('title'):
+                continue
+            results.append({'name': row['title'], 'formatted_address': row.get('address') or row['title'],
+                            'match_level': 'place_reference', 'source': self.name,
+                            'provider_id': row.get('place_id') or row.get('data_id') or '',
+                            'location': {'lat': lat, 'lon': lon, 'crs': 'wgs84'},
+                            'url': 'https://www.google.com/maps/search/?' + urllib.parse.urlencode({'api': '1', 'query': query}),
+                            })
+        return {'results': results[:request.top_k]}
 
 class NominatimGeocodeProvider:
     """Nominatim 适配器；默认拒绝公共 OSM 实例，坐标为 WGS84。"""
@@ -626,6 +670,11 @@ def _resolve_provider(ctx: RuntimeContext | None) -> GeocodeProvider:
     if not _allow_real_api():
         raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实地理编码 API")
     name = _env_value("GEOCODE_PROVIDER", _PROVIDER_AMAP).lower()
+    if name == _PROVIDER_SERPAPI:
+        key = _env_value('SERPAPI_API_KEY', '') or _env_value('SERPAPI_KEY', '')
+        if not key:
+            raise EngineUnavailableError('未配置 SERPAPI_API_KEY 或 SERPAPI_KEY')
+        return SerpApiMapsGeocodeProvider(api_key=key, timeout_sec=_env_timeout('SERPAPI_TIMEOUT_SEC'))
     if name == _PROVIDER_NOMINATIM:
         return _build_nominatim_provider()
     if name != _PROVIDER_AMAP:
@@ -821,6 +870,8 @@ def _normalize_hit(
     provider_id = _amap_text(item.get("provider_id", item.get("id")))
     if provider_id:
         hit["provider_id"] = provider_id
+    if isinstance(item.get('url'), str) and item['url'].startswith('https://www.google.com/maps/'):
+        hit['url'] = item['url']
     location = item.get("location")
     parsed = None
     if isinstance(location, dict):

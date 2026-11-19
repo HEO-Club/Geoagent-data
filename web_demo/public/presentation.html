@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>寻境 · 协查场景复盘</title><link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/presentation.css"><link rel="stylesheet" href="/presentation-police.css"><script type="module" src="/presentation.js"></script></head>
+<body>
+  <nav class="view-toolbar" aria-label="展示选项"><a id="desk-link" href="/">← 返回工作台</a><span>真实运行记录 · 协查场景仿真</span><button id="reference-button">设置原始参考点</button><a id="format-link" href="#">切换横幅</a><button id="evaluation-download">导出评估</button><button id="print-button">打印</button></nav>
+  <form id="reference-editor" class="reference-editor" hidden><div><h2>原始参考点 · 仅用于事后比对</h2><p>调查结束后填写；独立保存，不进入 Agent 输入、工具参数或任务目录。</p></div><label>纬度 Latitude<input id="reference-lat" type="number" step="any" min="-90" max="90" required></label><label>经度 Longitude<input id="reference-lon" type="number" step="any" min="-180" max="180" required></label><label>参考地点说明<input id="reference-label" maxlength="200" placeholder="用户提供的原始拍摄位置"></label><button id="reference-save" type="submit">保存并比对</button><p id="reference-message" role="status"></p></form>
+  <main class="presentation-board" id="board" aria-busy="true">
+    <header class="brand-row"><div class="brand"><svg viewBox="0 0 40 40" aria-hidden="true"><path d="m20 4 14 30-14-8-14 8Z"/><path d="m20 15 6 13-6-4-6 4Z"/></svg><strong>寻境<span>GEOAGENT</span></strong></div><div class="brand-caption">视觉线索 · 地理检索 · 空间求证</div><span id="engine-label" class="engine-label">深度调查</span><span id="state-tag" class="state-tag">正在载入</span></header>
+    <section class="case-body">
+      <figure class="image-panel"><img id="case-image" alt="本次调查的输入图片" hidden><div id="image-placeholder" class="image-placeholder">等待调查图片</div><figcaption><span class="tiny-mark"></span>协查场景原图 <span>CASE / 01</span></figcaption></figure>
+      <div class="findings-panel"><div class="eyebrow">案例 01 / 街景定位仿真</div><h1 id="case-title">从一张街景，逐步缩小调查范围。</h1><p id="location" class="location">正在加载本地调查记录…</p>
+        <div class="position-card"><div class="metric-head"><span id="coordinate-kind">位置核验</span><span id="precision">等待证据</span></div><strong id="point">详细地点确认后，再呈现坐标</strong><p id="position-note">不以区域中心点代替精确拍摄位置。</p></div>
+        <div class="metric-row"><div><span class="metric-label">总计用时</span><strong id="elapsed">—</strong><small>真实墙钟耗时</small></div><div><span class="metric-label">工具调用</span><strong id="tool-count">—</strong><small id="tool-note">等待返回</small></div><div><span class="metric-label">可复核线索</span><strong id="clue-count">—</strong><small id="source-note">待人工复核</small></div><div><span class="metric-label">token 消耗</span><strong id="token-count">—</strong><small>非费用或提效比例</small></div></div>
+        <p id="outcome" class="outcome">这里将展示实际调查结论，而非预设答案。</p>
+      </div>
+    </section>
+    <section class="comparison-section" aria-label="原始点与寻境输出点对照"><div class="section-label"><span>同图定位复盘 · 点位对照</span><span>事后验收 · 不向 Agent 提供参考答案</span></div><div class="comparison-grid"><article><span class="comparison-kicker">原始参考坐标</span><strong id="reference-point">等待提供原始坐标</strong><p id="reference-place">用户提供 · 未独立核验</p></article><article><span class="comparison-kicker" id="candidate-caption">寻境候选坐标</span><strong id="candidate-point">等待形成候选点</strong><p id="candidate-place">保留不确定性，不填预设答案</p></article><article class="distance-card"><span class="comparison-kicker" id="distance-label">与参考点的距离</span><strong id="distance-value">暂无法计算</strong><p id="bearing-value">点位齐备后按大圆距离计算</p></article></div><p id="comparison-note" class="comparison-note">原始坐标与模型输出独立记录；不会以原始坐标替代模型答案。</p></section>
+    <section class="evidence-section"><div class="section-label"><span>公开调查摘要</span><span>提取 / 推断 / 复核</span></div><ol id="public-steps" class="public-steps"><li><b>01</b><div><h2>观察线索</h2><p>等待本次调查的公开分析摘要。</p></div></li><li><b>02</b><div><h2>调用工具</h2><p>真实工具活动将自动同步。</p></div></li><li><b>03</b><div><h2>核验结论</h2><p>没有证据的层级不强行补全。</p></div></li></ol></section>
+    <details class="evidence-details"><summary>查看可复核线索与来源</summary><ol id="evidence-items"></ol><div id="source-items"></div></details>
+    <footer><span>让每个地点，有据可依。</span><span id="record-meta">LOCAL INVESTIGATION RECORD</span><span>场景仿真 · AI 候选待独立复核</span></footer>
+  </main><p id="view-error" role="alert" hidden></p>
+</body></html>

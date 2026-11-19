@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#173e32">
+  <meta name="description" content="GeoAgent 本地地理调查工作台。以图像与线索为起点，记录可追溯的调查过程。">
+  <title>寻境 · 地理调查工作台</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./results.css">
+  <script src="./app.js" type="module"></script>
+</head>
+<body>
+  <svg class="icon-library" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-compass" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m16 8-2.4 5.6L8 16l2.4-5.6Z"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7m2-4v6l4 2"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 15v5h16v-5"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8" cy="8" r="1.5"/><path d="m3 17 6-5 4 4 3-3 5 5"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 2.5 6.5L21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5ZM20 2v4m-2-2h4"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H5v18h14V8Zm0 0v5h5M8 12h8m-8 4h6"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v1"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M14 4h6v6m0-6L10 14m0-10H4v16h16v-6"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 9a8 8 0 0 0-14-4L3 8m0-5v5h5M4 15a8 8 0 0 0 14 4l3-3m0 5v-5h-5"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18M5 6h14M5 18h14"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-8 9-8 9s-8-4-8-9V6Zm-4 9 3 3 5-6"/></symbol>
+  </svg>
+
+  <a class="skip-link" href="#workspace">跳转至调查工作台</a>
+  <aside class="rail" aria-label="主导航">
+    <a class="brand-mark" href="./" title="GeoAgent 首页" aria-label="GeoAgent 首页"><svg viewBox="0 0 36 36" aria-hidden="true"><path d="m18 4 12 27-12-7-12 7Z"/><path d="m18 13 5 12-5-3-5 3Z"/></svg></a>
+    <span class="rail-divider"></span>
+    <button class="rail-button active" id="desk-nav" title="调查工作台" aria-label="调查工作台" aria-current="page"><svg class="icon"><use href="#i-grid"/></svg></button>
+    <button class="rail-button" id="history-nav" title="运行记录" aria-label="打开运行记录"><svg class="icon"><use href="#i-history"/></svg><span class="rail-count" id="history-count" hidden>0</span></button>
+    <button class="rail-button" id="new-nav" title="新建调查" aria-label="新建调查"><svg class="icon"><use href="#i-plus"/></svg></button>
+    <div class="rail-bottom"><span class="rail-vertical">LOOK CLOSER. GO FURTHER.</span><button class="rail-button" id="about-button" title="关于与隐私" aria-label="关于与隐私"><svg class="icon"><use href="#i-info"/></svg></button><span class="local-avatar" title="本地工作区">L</span></div>
+  </aside>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="wordmark">寻境<span class="brand-dot">.</span><span class="brand-description">GeoAgent · 地理调查工作台</span></div>
+      <div class="topbar-right"><span class="local-label"><span class="tiny-square"></span> LOCAL WORKSPACE</span><span class="topbar-rule"></span><button class="connection-button" id="connection-button" aria-haspopup="dialog"><span class="status-dot checking" id="connection-dot"></span><span id="connection-label">正在连接</span><svg class="icon small"><use href="#i-chevron"/></svg></button></div>
+    </header>
+
+    <main id="workspace" class="workspace">
+      <div class="page-heading"><div><div class="eyebrow"><span class="eyebrow-line"></span> THE GEOSPATIAL INVESTIGATION DESK</div><h1>每一个地点，都有迹可循<span class="heading-dot">。</span></h1><p>连接视觉线索与公开信息，让地理发现有据可依。</p></div><button id="new-session" class="button secondary"><svg class="icon"><use href="#i-plus"/></svg>新建调查</button></div>
+
+      <div class="desk-grid">
+        <section class="investigation-column" aria-label="调查输入与进度">
+          <form class="input-card" id="investigation-form">
+            <div class="card-heading"><div class="section-title"><span class="section-number">01</span><h2>调查起点</h2></div><div class="mode-switch" aria-label="运行模式"><button type="button" id="mode-demo" aria-pressed="false" hidden disabled>旧版回放</button><button type="button" id="mode-live" aria-pressed="true"><span class="live-ring"></span>智能调查</button></div></div>
+            <div class="mode-note live" id="mode-note"><svg class="icon small"><use href="#i-spark"/></svg><span>以图为引，循迹而行。</span></div>
+            <div class="engine-proof" id="engine-proof" role="status"><span class="status-dot checking" id="engine-dot"></span><div><strong id="engine-title">GeoAgent 智能引擎</strong><p id="engine-detail">视觉理解 · 地理检索 · 证据交叉核验</p></div></div>
+
+            <div class="drop-zone" id="drop-zone">
+              <input type="file" id="image-input" accept="image/jpeg,image/png,image/webp" class="visually-hidden" aria-label="选择调查图片">
+              <div class="upload-empty" id="upload-empty">
+                <svg class="landscape-art" viewBox="0 0 150 94" fill="none" aria-hidden="true"><path d="M14 78h122M22 68l29-31 24 25 16-18 37 34" stroke="currentColor" stroke-width="1.2"/><path d="m34 55 17-18 13 14M76 60l15-16 10 12" stroke="currentColor" stroke-width="1.2"/><path d="m44 44 7-7 7 8-8-2Z" fill="currentColor" opacity=".12"/><circle cx="104" cy="23" r="8" stroke="currentColor"/><path d="M15 14v12m-6-6h12M130 54v8m-4-4h8" stroke="currentColor" opacity=".4"/><path d="M17 86c23-13 80-13 115 0" stroke="currentColor" opacity=".3"/><rect x="4.5" y="4.5" width="141" height="85" rx="8" stroke="currentColor" stroke-dasharray="3 5" opacity=".18"/></svg>
+                <label for="image-input" class="upload-label">把一张照片，放在这里<span class="upload-action">选择图片 <svg class="icon small"><use href="#i-arrow"/></svg></span></label>
+                <p>拖放或粘贴图片 · JPG / PNG / WebP · 最大 10 MB</p>
+              </div>
+              <div id="image-preview" class="image-preview" hidden><img id="preview-image" alt="待调查图片预览"><div class="preview-caption"><svg class="icon small"><use href="#i-image"/></svg><span id="image-name"></span><span id="image-size"></span></div><button type="button" id="remove-image" class="image-remove" aria-label="移除图片"><svg class="icon"><use href="#i-close"/></svg></button></div>
+            </div>
+
+            <label class="field-label" for="prompt">你想了解什么？<span>图片与文字，至少提供一项</span></label>
+            <textarea id="prompt" rows="3" maxlength="12000" placeholder="例如：这张照片可能拍摄于哪里？请结合建筑、地形与道路标识寻找线索。"></textarea>
+            <div class="sample-row"><span>试一试</span><button type="button" class="sample-chip" data-sample="street">城市街景<svg class="icon tiny"><use href="#i-arrow"/></svg></button><button type="button" class="sample-chip" data-sample="landscape">自然地貌<svg class="icon tiny"><use href="#i-arrow"/></svg></button><button type="button" class="sample-chip" data-sample="architecture">建筑线索<svg class="icon tiny"><use href="#i-arrow"/></svg></button></div>
+
+            <div class="skills-section"><div class="skills-label"><svg class="icon small"><use href="#i-layers"/></svg><span>调查技能</span><span class="optional-label">可选 · 本地工作流</span></div><div id="skill-chips" class="skill-chips"><span class="skills-placeholder">正在获取可用技能…</span></div><details id="skill-details" class="skill-details" hidden><summary>查看技能说明</summary><div id="skill-descriptions"></div></details></div>
+            <label class="consent"><input type="checkbox" id="use-case-guide" checked><span>同一原图与原问题匹配时，启用已保存的案例线索；开启后会标记为辅助核验。取消勾选可做无辅助线索测试。</span></label>
+            <label class="consent" id="consent-wrap"><input type="checkbox" id="consent"><span>允许本次图片与文字由在线 AI 服务分析，并按需查询公开地理资料及匹配地图参考点。服务与数据说明见“关于与隐私”。</span></label>
+            <div id="form-error" class="inline-error" role="alert" hidden></div>
+            <div class="form-footer"><span class="privacy-note"><svg class="icon small"><use href="#i-shield"/></svg><span id="privacy-note">每一次探索，都尊重你的授权</span></span><button type="submit" id="submit-button" class="button primary" disabled><span id="submit-label">开始调查</span><svg class="icon"><use href="#i-arrow"/></svg></button></div>
+          </form>
+
+          <section id="codex-response" class="codex-response" hidden aria-label="GeoAgent 智能回答"><div class="card-heading"><div class="section-title"><svg class="icon"><use href="#i-spark"/></svg><h2>GeoAgent 智能回答</h2></div><span id="answer-status" class="mode-badge live">正在生成</span></div><p id="answer-location" class="answer-location"></p><div id="answer-text" class="answer-text" aria-live="off"></div><p class="answer-foot">AI 生成内容 · 请结合证据独立核验</p></section>
+
+          <section class="progress-card" aria-labelledby="progress-heading">
+            <div class="card-heading"><div class="section-title"><span class="section-number">02</span><h2 id="progress-heading">调查进度</h2></div><div class="progress-controls"><span class="run-status" id="run-status">尚未开始</span><button class="text-button danger" id="cancel-button" hidden><svg class="icon small"><use href="#i-stop"/></svg>停止</button></div></div>
+            <div class="stream-notice" id="stream-notice" role="status" hidden></div>
+            <div class="progress-empty" id="progress-empty"><div class="empty-orbit"><svg class="icon"><use href="#i-compass"/></svg></div><div><h3>好问题，是发现的第一步</h3><p>开始调查后，这里将展示阶段摘要、工具活动与证据进展。</p></div><span class="empty-dots"><i></i><i></i><i></i></span></div>
+            <div id="run-meta" class="run-meta" hidden><span id="run-mode-badge" class="mode-badge"></span><span id="run-time"></span><span id="run-id"></span></div>
+            <div id="run-metrics" class="run-metrics" hidden><div><span>实际耗时</span><strong id="elapsed-time">—</strong></div><div><span>定位层级</span><strong id="precision-level">等待证据</strong></div><a id="presentation-link" class="button secondary" target="_blank" rel="noopener">展示视图 ↗</a></div>
+            <div id="run-brief" class="run-brief" hidden><img id="run-image" alt="本次调查提交的图片" hidden><p id="run-prompt"></p></div>
+            <ol class="timeline" id="timeline" aria-label="调查进度时间线" aria-busy="false"></ol>
+            <div id="run-error" class="run-error" role="alert" hidden><svg class="icon"><use href="#i-info"/></svg><div><h3>本次调查未能完成</h3><p id="run-error-message"></p><button class="text-button" id="retry-run">将线索载入新调查 <svg class="icon small"><use href="#i-arrow"/></svg></button></div></div>
+            <div class="progress-foot"><span class="tiny-square"></span>仅展示分析摘要，不展示模型内部推理</div>
+          </section>
+        </section>
+
+        <aside class="findings-column" aria-label="地图、结果与证据">
+          <section class="map-card" aria-labelledby="map-heading">
+            <div class="card-heading"><div class="section-title"><span class="section-number">03</span><h2 id="map-heading">空间线索</h2></div><span class="micro-label">SPATIAL CONTEXT</span></div>
+            <div class="map-canvas" id="map-canvas">
+              <div class="map-top-label"><span class="map-dot"></span><span id="map-status">等待地理线索</span></div>
+              <svg class="world-map" viewBox="0 0 720 360" role="img" aria-label="示意性世界地图，不代表精确边界或实际定位范围">
+                <defs><pattern id="map-grid" width="60" height="60" patternUnits="userSpaceOnUse"><path d="M60 0H0v60" fill="none" stroke="#9bada0" stroke-width=".6" opacity=".32"/></pattern><pattern id="land-dots" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r=".75" fill="#9aac93" opacity=".35"/></pattern><path id="continents" d="m52 93 22-24 38-6 12-18 42-6 15 13 36 5 18 17-7 19-28 8-9 18-20 7-8 22 22 20 7 26 22 11 7 21-14 4-18-22-19-5-18-30-24-13-8-20-24-9-18-21-19-1ZM202 33l22-14 35 8-5 26-26 16-17-12Zm-5 190 24-9 35 16 10 23-13 36-16 15-10 28-15-12-3-30-14-24-12-24Zm139-128 5-21 22-8 13 8 14-18 26 7 13-16 43-6 30 17 41-4 32 13 40 3 33 22-7 20-27 9-21-5-18 17-24-6-8 19-25 9-4 26-16 20-16-25-17-8-7-29-21-2-14 14-25-14-22 2-9-14-27 3-14-16Zm7 43 27-7 35 15 21 32-8 37-20 14-14 33-20-7-7-33-20-30-6-31Zm159 43 18 5 9 27-12 7-13-17Zm34 43 25 1 17 12 34 4 10 9-20 7-30-11-19 1Zm27 39 32-15 34 9 12 24-9 21-32-1-12 10-26-12-5-21Zm65-99 7-9 7 8-8 20-6 8Zm19 145 11-15 5 10-9 18ZM422 245l7-12 5 17-5 14Z"/></defs>
+                <rect width="720" height="360" fill="url(#map-grid)"/>
+                <g class="map-topography" fill="none" stroke="#acbaaa" stroke-width=".7" opacity=".28"><ellipse cx="380" cy="168" rx="313" ry="136"/><ellipse cx="380" cy="168" rx="290" ry="117"/><ellipse cx="380" cy="168" rx="265" ry="98"/><path d="M0 278c83-63 124 35 211-9S330 198 428 259s141 72 292-19M0 294c86-67 132 34 217-7s118-70 215-11 148 68 288-17"/></g>
+                <use href="#continents" fill="#c8d3bc" stroke="#aebaab" stroke-width="1" stroke-linejoin="round"/><use href="#continents" fill="url(#land-dots)"/>
+                <path d="M0 180h720M360 0v360" stroke="#93a991" stroke-width=".7" stroke-dasharray="3 5" opacity=".45"/>
+                <g id="map-candidates"></g><g id="map-marker" hidden><circle r="25" fill="#29674e" opacity=".09"/><circle r="15" fill="#29674e" opacity=".12"/><circle r="5.5" fill="#1b5940" stroke="#fff" stroke-width="2.5"/><path d="M0-9v-9M0 9v9M9 0h9M-9 0h-9" stroke="#1b5940" stroke-width="1"/></g>
+              </svg>
+              <div class="map-compass" aria-hidden="true"><span>N</span><svg viewBox="0 0 24 32"><path d="m12 3 7 24-7-6-7 6Z" fill="#315746"/><path d="m12 3 7 24-7-6Z" fill="#afbf9f"/></svg></div>
+              <span class="map-latitude" aria-hidden="true">0° EQUATOR</span>
+              <div class="map-controls"><button type="button" id="map-focus" title="聚焦参考点">聚焦</button><button type="button" id="map-world" title="查看世界范围">世界</button></div>
+              <div class="map-bottom-label"><span>NATURAL EARTH / WGS84</span><span>参考示意 · 非街道底图</span></div>
+            </div>
+            <div id="map-caption" class="map-caption" hidden><strong id="map-place"></strong><p id="map-note"></p></div>
+            <div class="coordinate-bar"><div><svg class="icon"><use href="#i-pin"/></svg><div><span id="coordinate-label" class="mini-label">位置核验</span><p id="coordinates">详细地点确认后展示坐标</p></div></div><a id="osm-link" class="map-external" href="https://www.openstreetmap.org" target="_blank" rel="noopener noreferrer" hidden>在地图中查看<svg class="icon small"><use href="#i-link"/></svg></a></div>
+          </section>
+
+          <section class="result-card" aria-labelledby="result-heading">
+            <div class="result-tabs" role="tablist" aria-label="调查发现"><button id="tab-result" role="tab" aria-selected="true" aria-controls="panel-result" tabindex="0"><svg class="icon small"><use href="#i-file"/></svg><span id="result-heading">调查结果</span></button><button id="tab-evidence" role="tab" aria-selected="false" aria-controls="panel-evidence" tabindex="-1"><svg class="icon small"><use href="#i-layers"/></svg>证据链 <span id="evidence-count" class="tab-count">0</span></button><button id="export-button" class="export-button" title="导出 Markdown 报告" aria-label="导出 Markdown 报告" disabled><svg class="icon"><use href="#i-download"/></svg></button></div>
+            <div id="panel-result" role="tabpanel" aria-labelledby="tab-result" tabindex="0">
+              <div id="result-empty" class="result-empty"><div class="result-art" aria-hidden="true"><div class="art-ring ring-one"></div><div class="art-ring ring-two"></div><svg class="icon"><use href="#i-pin"/></svg><span class="art-cross one">+</span><span class="art-cross two">+</span></div><h3>下一站，等待发现</h3><p>调查完成后，定位结论、关键依据<br>与不确定性将在这里汇总。</p><span class="empty-caption">A PLACE. A STORY. A TRACE.</span></div>
+              <article id="result-content" class="result-content" hidden><div class="result-eyebrow"><span class="mini-label">调查结论</span><span id="result-mode" class="mode-badge"></span></div><h3 id="result-location"></h3><div id="confidence" class="confidence" hidden></div><div id="result-summary" class="safe-markdown"></div><div class="limitations"><h4><svg class="icon small"><use href="#i-info"/></svg>边界与不确定性</h4><ul id="limitations-list"></ul></div></article>
+            </div>
+            <div id="panel-evidence" role="tabpanel" aria-labelledby="tab-evidence" tabindex="0" hidden><div class="evidence-intro"><h3>让每个结论，有迹可查。</h3><p>这里只列出后端返回的证据，不自动补充或编造来源。</p></div><ol id="evidence-list" class="evidence-list"></ol><p id="evidence-empty" class="evidence-empty">尚无证据。等待调查结果返回。</p></div>
+            <div class="result-foot"><svg class="icon small"><use href="#i-compass"/></svg><span>保持好奇，也保留审慎。</span></div>
+          </section>
+          <div class="desk-note"><span class="note-index">FIELD NOTE / 001</span><p>一块路牌、一段山脊、一束光。<br>世界把答案，藏在细节里。</p><svg class="icon"><use href="#i-globe"/></svg></div>
+        </aside>
+      </div>
+      <footer class="page-footer"><span>GEOAGENT <span class="footer-slash">/</span> 从线索，到坐标</span><span>本地工作区 <span class="footer-dot">·</span> 结果需独立核验</span></footer>
+    </main>
+  </div>
+
+  <dialog id="history-dialog" class="drawer" aria-labelledby="history-heading"><div class="dialog-heading"><div><span class="eyebrow">INVESTIGATION ARCHIVE</span><h2 id="history-heading">运行记录</h2></div><button class="icon-button" data-close="history-dialog" aria-label="关闭运行记录"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="history-toolbar"><span id="history-description">保存在本地服务中的调查</span><button id="refresh-history" class="icon-button" title="刷新记录" aria-label="刷新记录"><svg class="icon"><use href="#i-refresh"/></svg></button></div><div id="history-list" class="history-list"></div></dialog>
+  <dialog id="status-dialog" class="modal" aria-labelledby="status-heading"><div class="dialog-heading"><div><span class="eyebrow">LOCAL CONNECTION</span><h2 id="status-heading">工作区连接</h2></div><button class="icon-button" data-close="status-dialog" aria-label="关闭连接状态"><svg class="icon"><use href="#i-close"/></svg></button></div><p id="status-summary" class="dialog-copy">正在检查本地服务…</p><div id="status-services" class="service-list"></div><div class="status-footer"><span id="last-checked">尚未检查</span><button id="refresh-status" class="button secondary"><svg class="icon small"><use href="#i-refresh"/></svg>重新检查</button></div></dialog>
+<dialog id="about-dialog" class="modal" aria-labelledby="about-heading"><div class="dialog-heading"><div><span class="eyebrow">A LITTLE CONTEXT</span><h2 id="about-heading">关于与隐私</h2></div><button class="icon-button" data-close="about-dialog" aria-label="关闭说明"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="about-copy"><p>GeoAgent 整合视觉理解、调查技能与地理工具，让地点发现有据可依。</p><h3>服务与数据</h3><p>当前版本使用本机登录的 OpenAI Codex 服务作为第三方推理运行时，通过 App Server 创建独立任务，并非自研基础模型或当前桌面聊天的镜像。图片和文字会发送给该模型；公开地点与检索词可发送给已配置的地理服务。相关调用消耗该账号或供应商额度。图片不上传至额外服务。</p><h3>地图与精度</h3><p>先确认具体道路或地标与详细地址，再考虑呈现坐标；只有城市或区域时可显示明确标注的候选代表点；模型粗估不是精确拍摄点。拍摄点须有实景空间对应说明与本轮工具来源；地理编码只能提供地点参考点，不等于精确拍摄点。多个候选不会被偷偷选为定论。底图为本地 Natural Earth 陆地数据（公有领域），不包含国家边界，也不请求外部地图瓦片。点击地图外链后才会打开外部站点。</p><details id="engine-technical" class="technical-details"><summary>技术详情与本次用量</summary><pre id="engine-tech-data">尚未选择任务。旧任务未记录 token，不代表没有消耗。</pre><p>token 计数不等于账单或额度百分比；账号窗口数据包含其他客户端的调用。</p></details></div></dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <noscript><div class="noscript">此工作台需要 JavaScript。请启用后刷新页面。</div></noscript>
+</body>
+</html>

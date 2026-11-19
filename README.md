@@ -14,6 +14,8 @@
 
 真实 Tool Runtime Harness 是 Stage 3 后的可选重放/复核层，不属于数据蒸馏 Stage，也不会改写 Stage 2/3 Observation。
 
+本地寻境工作台的启动、真实 Codex 流式运行、MCP 图片交付和迁移说明见 [web_demo/README.md](web_demo/README.md)。当前修复状态、未解决问题及下一轮20条分层试验边界见 [2026-11-19 工程发布清单](docs/ENGINEERING_STATUS_AND_DEVELOP_RELEASE_20261119.md)。
+
 ## 快速开始
 
 ```bash

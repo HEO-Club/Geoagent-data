@@ -331,6 +331,7 @@ def test_playwright_route_blocks_private_subrequests(monkeypatch: Any) -> None:
 
 
 def test_http_reader_extracts_article_and_strips_html(monkeypatch: Any) -> None:
+    monkeypatch.setattr('tool._http_safety._resolved_addresses', lambda host, port: {'93.184.216.34'})
     html = """
     <html>
       <head><title>Stone Bridge</title></head>
@@ -415,6 +416,9 @@ def test_http_reader_extracts_article_and_strips_html(monkeypatch: Any) -> None:
 
 
 def test_transport_drop_is_retried_twice(monkeypatch: Any) -> None:
+    # Mocked transport test: DNS must not depend on the user's VPN/TUN setup.
+    # Production URL safety checks remain enabled and are tested separately.
+    monkeypatch.setattr("tool._http_safety._resolved_addresses", lambda host, port: {"93.184.216.34"})
     attempts = {"count": 0}
 
     class _Ok:
@@ -457,6 +461,7 @@ def test_transport_drop_is_retried_twice(monkeypatch: Any) -> None:
 
 
 def test_http_error_is_not_retried(monkeypatch: Any) -> None:
+    monkeypatch.setattr("tool._http_safety._resolved_addresses", lambda host, port: {"93.184.216.34"})
     import urllib.error
     from io import BytesIO
 

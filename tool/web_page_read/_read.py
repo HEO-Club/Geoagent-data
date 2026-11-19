@@ -18,6 +18,9 @@ from tool._http_safety import (
     PublicHttpRedirectHandler,
     UnsafeHttpUrlError,
     require_public_http_url,
+    require_public_page_url,
+    PublicPageHTTPHandler,
+    PublicPageHTTPSHandler,
 )
 from tool.contract import Observation, RuntimeContext
 
@@ -408,6 +411,9 @@ def _parse_optional_result_id(raw: Any) -> str | None:
 def _url_from_result_id(result_id: str, ctx: RuntimeContext | None) -> str:
     previous = ctx.previous_tool_result if ctx is not None else None
     rows = previous.get("results") if isinstance(previous, dict) else None
+    registry = ctx.extras.get('_web_search_results', {}) if ctx is not None else {}
+    if isinstance(registry, dict) and result_id in registry:
+        rows = [registry[result_id]]
     if not isinstance(rows, list):
         raise ReadInputError(f"找不到搜索结果 {result_id}", "unknown_result_id")
     for item in rows:
@@ -528,7 +534,7 @@ def _http_get(
     """读取网页。连接中断或超时再试两次；HTTP 状态错误立即失败。"""
 
     try:
-        require_public_http_url(url)
+        require_public_page_url(url)
     except UnsafeHttpUrlError as exc:
         raise FetchError(str(exc), "unsafe_url") from exc
     last_transport: BaseException | None = None
@@ -536,12 +542,15 @@ def _http_get(
         request = urllib.request.Request(url, method="GET")
         request.add_header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
         request.add_header("User-Agent", user_agent)
-        opener = urllib.request.build_opener(PublicHttpRedirectHandler(max_redirects))
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
+            PublicHttpRedirectHandler(max_redirects, validator=require_public_page_url),
+        )
         try:
             with opener.open(request, timeout=timeout_sec) as response:
                 status = int(getattr(response, "status", 200) or 200)
                 final_url = str(response.geturl() or url)
-                require_public_http_url(final_url)
+                require_public_page_url(final_url)
                 content_type = str(response.headers.get("Content-Type") or "")
                 body = _read_limited(response, max_bytes)
                 return status, final_url, content_type, body

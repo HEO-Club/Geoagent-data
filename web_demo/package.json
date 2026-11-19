@@ -1,0 +1,9 @@
+{
+  "name": "geoagent-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local GeoAgent presentation workbench, powered by Codex App Server and the existing GeoAgent MCP runtime",
+  "scripts": {"start": "node server.mjs", "test": "node --test test/*.test.mjs"},
+  "engines": {"node": ">=20"}
+}

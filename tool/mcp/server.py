@@ -18,6 +18,7 @@ from mcp.types import (
 )
 
 from tool.mcp.session import McpSession
+from tool.mcp.media import call_with_images
 
 SERVER_NAME = "geoagent-tools"
 
@@ -26,6 +27,7 @@ def create_server(session: McpSession | None = None) -> Server:
     """创建 stdio MCP Server；未传入会话时按环境变量初始化。"""
 
     bound = session or McpSession.from_env()
+    tool_lock = asyncio.Lock()
 
     async def on_list_tools(
         _ctx: Any,
@@ -47,13 +49,14 @@ def create_server(session: McpSession | None = None) -> Server:
         params: CallToolRequestParams,
     ) -> CallToolResult:
         arguments = params.arguments if isinstance(params.arguments, dict) else {}
-        payload = bound.call(params.name, arguments)
+        async with tool_lock:
+            payload, images = await asyncio.to_thread(call_with_images, bound, params.name, arguments)
         return CallToolResult(
             content=[
                 TextContent(
                     type="text",
                     text=json.dumps(payload, ensure_ascii=False),
-                )
+                ), *images
             ]
         )
 

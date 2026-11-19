@@ -292,15 +292,36 @@ def _disallowed_path_error(value: Any, ctx: RuntimeContext) -> str | None:
     return None
 
 
+_DROP_ARTIFACT_VALUE = object()
+
+
 def _strip_artifact_paths(artifacts: dict[str, Any]) -> dict[str, Any]:
-    cleaned: dict[str, Any] = {}
-    for key, value in artifacts.items():
-        if str(key).endswith("_path"):
-            continue
-        if isinstance(value, str) and Path(value).is_absolute():
-            continue
-        cleaned[key] = value
-    return cleaned
+    """递归移除 artifact 中的本机路径，同时保留稳定的 image/result ID。"""
+
+    cleaned = _strip_artifact_value(artifacts)
+    return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _strip_artifact_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if str(key).endswith("_path"):
+                continue
+            nested = _strip_artifact_value(item)
+            if nested is _DROP_ARTIFACT_VALUE:
+                continue
+            cleaned[key] = nested
+        return cleaned
+    if isinstance(value, list):
+        cleaned_list = [_strip_artifact_value(item) for item in value]
+        return [item for item in cleaned_list if item is not _DROP_ARTIFACT_VALUE]
+    if isinstance(value, tuple):
+        cleaned_tuple = [_strip_artifact_value(item) for item in value]
+        return [item for item in cleaned_tuple if item is not _DROP_ARTIFACT_VALUE]
+    if isinstance(value, str) and Path(value).is_absolute():
+        return _DROP_ARTIFACT_VALUE
+    return value
 
 
 def _split_paths(raw: str | None) -> list[Path]:

@@ -266,6 +266,7 @@ class OverpassProvider:
         retry_attempts: int = _RETRY_ATTEMPTS,
         retry_delays_sec: tuple[float, ...] = _RETRY_DELAYS_SEC,
         sleep: Callable[[float], None] | None = None,
+        total_timeout_sec: float = 60.0,
     ) -> None:
         if not endpoints:
             raise EngineUnavailableError("没有可用的 Overpass 端点", "invalid_provider")
@@ -275,19 +276,26 @@ class OverpassProvider:
         self._retry_attempts = max(1, retry_attempts)
         self._retry_delays_sec = retry_delays_sec
         self._sleep = sleep or time.sleep
+        self._total_timeout_sec = max(1.0, min(total_timeout_sec, 60.0))
 
     def query(self, request: OsmQueryRequest) -> dict[str, Any]:
         """依次询问端点。全部因 5xx、429、超时或网络失败而失败时，隔开后再整轮重试。"""
 
         last_error: EngineUnavailableError | None = None
+        deadline = time.monotonic() + self._total_timeout_sec
         for attempt in range(self._retry_attempts):
+            if time.monotonic() >= deadline:
+                raise EngineUnavailableError('Overpass 已达到累计60秒等待预算；请更换数据源或稍后重试', 'timeout')
             try:
-                return self._query_once(request)
+                return self._query_once(request, deadline=deadline)
             except EngineUnavailableError as exc:
                 if exc.error_code not in _FAILOVER_ERROR_CODES or attempt + 1 >= self._retry_attempts:
                     raise
                 last_error = exc
-                self._sleep(self._retry_delay(attempt))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise EngineUnavailableError('Overpass 已达到累计60秒等待预算；公共服务可能拥堵', 'timeout') from exc
+                self._sleep(min(self._retry_delay(attempt), remaining))
         if last_error is not None:
             raise last_error
         raise EngineUnavailableError("Overpass 没有返回结果", "provider_error")
@@ -298,7 +306,7 @@ class OverpassProvider:
         index = min(attempt, len(self._retry_delays_sec) - 1)
         return self._retry_delays_sec[index]
 
-    def _query_once(self, request: OsmQueryRequest) -> dict[str, Any]:
+    def _query_once(self, request: OsmQueryRequest, *, deadline: float | None = None) -> dict[str, Any]:
         """问完当前端点列表。前一台 5xx、429、超时或网络失败时再问下一台。"""
 
         body = urllib.parse.urlencode({"data": request.ql}).encode("utf-8")
@@ -311,12 +319,15 @@ class OverpassProvider:
         failures: list[str] = []
         last_code = "provider_error"
         for endpoint in self._endpoints:
+            remaining = deadline - time.monotonic() if deadline is not None else http_timeout
+            if remaining <= 0:
+                raise EngineUnavailableError('Overpass 已达到累计等待预算', 'timeout')
             try:
                 raw = _http_post_json(
                     endpoint,
                     body=body,
                     headers=headers,
-                    timeout_sec=http_timeout,
+                    timeout_sec=min(http_timeout, remaining),
                     error_prefix="Overpass",
                 )
             except EngineUnavailableError as exc:
