@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,7 @@ from typing import Any
 
 from pipeline.schemas.tools import ToolForest
 from pipeline.stage3_normalize_format.trees import load_forest
+from tool._call_control import current_call
 from tool.contract import Observation, RuntimeContext
 from tool.mcp.catalog import (
     DEFAULT_CATALOG_PATH,
@@ -151,6 +153,11 @@ class McpSession:
                 "executor_exception",
             )
 
+        control = current_call.get() if name == "video_frame_extract__frame_retrieve" else None
+        if control:
+            if stopped := control.stop_reason():
+                observation = Observation(ok=False, error=stopped[0], error_code=stopped[1])
+            observation.diagnostics = control.retry_diagnostics(observation.diagnostics)
         payload = observation_payload(observation)
         if payload["ok"] and isinstance(observation.result, dict):
             _update_context_after_success(
@@ -198,6 +205,7 @@ def observation_payload(observation: Observation) -> dict[str, Any]:
     """把 Observation 收成可 JSON 序列化的 MCP 回执。"""
 
     artifacts = observation.artifacts if isinstance(observation.artifacts, dict) else {}
+    diagnostics = _public_diagnostics(observation.diagnostics)
     return _jsonable(
         {
             "ok": bool(observation.ok),
@@ -210,8 +218,46 @@ def observation_payload(observation: Observation) -> dict[str, Any]:
             ),
             "error": observation.error,
             "error_code": observation.error_code,
+            **({"diagnostics": diagnostics} if diagnostics else {}),
         }
     )
+
+
+def _diagnostic_fields(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        return {}
+    fields = {}
+    for key in ("stage", "transport_stage", "error_code"):
+        token = value.get(key)
+        if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", token):
+            if not contains_credential_fields(token):
+                fields[key] = token
+    if value.get("retry_transport") == "system_curl":
+        fields["retry_transport"] = "system_curl"
+    host = value.get("endpoint_host")
+    if isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host):
+        if not contains_credential_fields(host):
+            fields["endpoint_host"] = host
+    status = value.get("http_status")
+    if type(status) is int and 100 <= status <= 599:
+        fields["http_status"] = status
+    duration = value.get("duration_sec")
+    if type(duration) in (int, float) and 0 < duration < float("inf"):
+        fields["duration_sec"] = duration
+    count = value.get("retry_count")
+    if type(count) is int and count >= 0:
+        fields["retry_count"] = count
+    return fields
+
+
+def _public_diagnostics(value: Any) -> dict[str, Any]:
+    fields = _diagnostic_fields(value)
+    attempts = value.get("attempts") if isinstance(value, dict) else None
+    if isinstance(attempts, list):
+        cleaned = [entry for item in attempts[:8] if (entry := _diagnostic_fields(item))]
+        if cleaned:
+            fields["attempts"] = cleaned
+    return fields
 
 
 def _update_context_after_success(

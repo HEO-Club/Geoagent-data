@@ -7,29 +7,42 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
+from uuid import uuid4
 
 from PIL import Image
 
+from tool._call_control import current_call
 from tool._gate import allow_real_api as _allow_real_api
+from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._http_safety import (
+    HeaderDeadline,
     PublicHttpRedirectHandler,
-    UnsafeHttpUrlError,
-    require_public_http_url,
-    require_public_page_url,
     PublicPageHTTPHandler,
     PublicPageHTTPSHandler,
+    UnsafeHttpUrlError,
+    require_public_page_url,
 )
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
+from tool.runtime.file_io import retry_file_busy
+from tool.video_frame_extract._commons_curl import (
+    CommonsDownloadError,
+    commons_curl,
+    fetch_commons_once,
+    video_http_error_code,
+)
 
 _DEFAULT_FETCH_TIMEOUT_SEC = 60.0
 _DEFAULT_MAX_BYTES = 100 * 1024 * 1024
@@ -56,9 +69,10 @@ _TIMECODE_RE = re.compile(
 class ExtractInputError(Exception):
     """video / timestamps 等输入无法按合同解析。"""
 
-    def __init__(self, message: str, error_code: str) -> None:
+    def __init__(self, message: str, error_code: str, *, diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = dict(diagnostics or {})
 
 class ExtractFailedError(Exception):
     """单次抽帧失败（越界、解码失败或输出为空）。"""
@@ -151,7 +165,7 @@ class FfmpegFrameExtractor:
             raise ExtractFailedError(f"ffmpeg 抽帧失败: {detail or 'empty output'}")
         pts, width, height = _parse_showinfo(log)
         if width is None or height is None:
-            with Image.open(out_path) as opened:
+            with retry_file_busy(Image.open, out_path) as opened:
                 width, height = opened.size
         extracted = pts if pts is not None else timestamp_sec
         return ExtractedFrame(
@@ -201,45 +215,111 @@ class HttpVideoFetcher:
         self.user_agent = user_agent
 
     def fetch(self, url: str, dest: Path) -> Path:
+        _load_dotenv()
         if not _allow_real_api():
             raise EngineUnavailableError(
                 "ALLOW_REAL_TOOL_API=false，禁止下载远程视频",
             )
+        control = current_call.get()
+        deadline = time.monotonic() + self.timeout_sec
+        if control and control.deadline is not None:
+            deadline = min(deadline, control.deadline)
+
+        info: dict[str, Any] = {"stage": "download", "transport_stage": "resolve", "retry_count": 0}
+
+        def remaining() -> float:
+            if control and (reason := control.stop_reason()):
+                raise ExtractInputError(*reason, diagnostics=info)
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise ExtractInputError("下载远程视频超时", "timeout", diagnostics=info)
+            return seconds
+
+        def validate_target(target: str) -> str:
+            info["transport_stage"] = "resolve"
+            validated = require_public_page_url(target)
+            info["endpoint_host"] = urllib.parse.urlsplit(validated).hostname
+            info["transport_stage"] = "before_headers"
+            return validated
+
         try:
-            require_public_page_url(url)
+            remaining()
+            url = validate_target(url)
         except UnsafeHttpUrlError as exc:
-            raise ExtractInputError(str(exc), "unsafe_url") from exc
+            raise ExtractInputError(str(exc), exc.error_code, diagnostics=info) from exc
+        remaining()
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.is_file() and dest.stat().st_size > 0:
             return dest
-        request = urllib.request.Request(url, method="GET")
-        request.add_header("User-Agent", self.user_agent)
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
-            PublicHttpRedirectHandler(validator=require_public_page_url))
-        try:
-            with opener.open(request, timeout=self.timeout_sec) as response:
-                require_public_page_url(str(response.geturl() or url))
-                content_type = str(response.headers.get('Content-Type', '')).lower()
-                if 'text/html' in content_type or 'application/xhtml' in content_type:
-                    raise ExtractInputError('链接返回播放网页而不是视频文件；请提供合法可下载的媒体URL或本地视频', 'unsupported_media')
-                body = _read_limited(response, self.max_bytes)
-        except urllib.error.URLError as exc:
-            raise ExtractInputError(
-                f"无法下载视频: {getattr(exc, 'reason', exc)}",
-                "video_not_found",
-            ) from exc
-        except (TimeoutError, OSError) as exc:
-            raise ExtractInputError(f"无法下载视频: {exc}", "video_not_found") from exc
-        except UnsafeHttpUrlError as exc:
-            raise ExtractInputError(str(exc), "unsafe_url") from exc
-        if body is None:
-            raise ExtractInputError("远程视频超过大小上限", "video_not_found")
-        dest.write_bytes(body)
-        if dest.stat().st_size <= 0:
-            dest.unlink(missing_ok=True)
-            raise ExtractInputError("远程视频下载为空", "video_not_found")
-        return dest
+
+        previous_error = None
+        retry_commons_handshake = False
+        for attempt in range(2):
+            # Split the waiting time for a stalled connection. A progressing
+            # download may keep using the common deadline while chunks arrive.
+            timeout = remaining() / (2 - attempt)
+            info = {"stage": "download", "endpoint_host": urllib.parse.urlsplit(url).hostname,
+                    "transport_stage": "before_headers", "retry_count": attempt}
+            if previous_error is not None:
+                executable = commons_curl(url, timeout=timeout) if retry_commons_handshake else None
+                timeout = remaining()
+                if executable:
+                    previous_error["retry_transport"] = info["retry_transport"] = "system_curl"
+                info["attempts"] = [previous_error]
+                if control:
+                    control.record_retry(previous_error)
+                if executable:
+                    try:
+                        return fetch_commons_once(executable, url, dest, deadline=deadline,
+                                                  max_bytes=self.max_bytes, user_agent=self.user_agent)
+                    except CommonsDownloadError as exc:
+                        raise ExtractInputError(str(exc), exc.error_code, diagnostics={**info, **exc.diagnostics}) from exc
+            request = urllib.request.Request(url, method="GET", headers={"User-Agent": self.user_agent})
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
+                PublicHttpRedirectHandler(validator=validate_target),
+                HeaderDeadline(min(deadline, time.monotonic() + timeout)),
+            )
+            try:
+                with opener.open(request, timeout=timeout) as response:
+                    status = getattr(response, "status", None)
+                    if isinstance(status, int):
+                        info["http_status"] = status
+                    validate_target(str(response.geturl() or url))
+                    info["transport_stage"] = "read_body"
+                    content_type = str(response.headers.get("Content-Type", "")).lower()
+                    if "text/html" in content_type or "application/xhtml" in content_type:
+                        raise ExtractInputError(
+                            "链接返回播放网页，请提供合法可下载的媒体 URL 或本地视频", "unsupported_media",
+                        )
+                    if status == 206:
+                        raise ExtractInputError("链接仅返回视频的一部分", "unsupported_media")
+                    _save_download(response, dest, self.max_bytes, remaining, reserve_retry=(attempt == 0))
+                return dest
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                info.update(transport_stage="response", http_status=exc.code)
+                code = video_http_error_code(exc.code)
+                raise ExtractInputError(f"无法下载视频：HTTP {exc.code}", code, diagnostics=info) from exc
+            except UnsafeHttpUrlError as exc:
+                info["transport_stage"] = "resolve"
+                raise ExtractInputError(str(exc), exc.error_code, diagnostics=info) from exc
+            except ExtractInputError as exc:
+                exc.diagnostics.update(info)
+                raise
+            except (OSError, http.client.HTTPException) as exc:
+                code, detail = classify_network_error(exc)
+                cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                info["transport_stage"] = getattr(cause, "page_transport_stage", info["transport_stage"])
+                if attempt == 0 and code in {"tls_eof", "remote_disconnected", "timeout"}:
+                    previous_error = {**info, "error_code": code}
+                    retry_commons_handshake = (
+                        info["transport_stage"] == "tls_handshake" and not getattr(request, "redirect_dict", None)
+                    )
+                    continue
+                raise ExtractInputError(f"无法下载视频：{detail}", code, diagnostics=info) from exc
+        raise AssertionError("missing video download attempt")
+
 
 def execute_frame_retrieve(
     *,
@@ -257,27 +337,29 @@ def execute_frame_retrieve(
         video_path = _resolve_video(video_ref, ctx)
         extractor = _resolve_extractor(ctx)
     except ExtractInputError as exc:
-        return _fail(str(exc), exc.error_code)
+        return Observation(ok=False, error=str(exc), error_code=exc.error_code, diagnostics=exc.diagnostics)
     except EngineUnavailableError as exc:
         return _fail(str(exc), exc.error_code)
 
     duration = _probe_duration(extractor, video_path)
     artifact = _artifact_dir(ctx)
+    frame_run_id = uuid4().hex
     frames: list[dict[str, Any]] = []
     image_ids: list[str] = []
     image_paths: list[str] = []
     missing: list[dict[str, Any]] = []
 
     for index, timestamp_sec in enumerate(timestamps):
-        if duration is not None and timestamp_sec > duration:
+        if duration is not None and timestamp_sec >= duration:
             missing.append(
                 {
                     "requested_time_sec": timestamp_sec,
+                    "error_code": "timestamp_out_of_range",
                     "error": "时间点超出视频时长",
                 }
             )
             continue
-        out_path = artifact / f"frame_{index}_{_stamp(timestamp_sec)}.jpg"
+        out_path = artifact / f"frame_{frame_run_id}_{index}_{_stamp(timestamp_sec)}.jpg"
         try:
             extracted = extractor.extract(video_path, timestamp_sec, out_path)
         except (ExtractFailedError, OSError, RuntimeError) as exc:
@@ -314,7 +396,12 @@ def execute_frame_retrieve(
 
     if not frames:
         detail = missing[0]["error"] if missing else "未能提取任何帧"
-        return _fail(str(detail), "extract_failed")
+        failure = _fail(str(detail), "extract_failed")
+        if duration is not None:
+            failure.diagnostics = {"duration_sec": duration}
+            if missing and all(item.get("error_code") == "timestamp_out_of_range" for item in missing):
+                failure.diagnostics["error_code"] = "timestamp_out_of_range"
+        return failure
 
     applied: dict[str, Any] = {
         "timestamps": timestamps,
@@ -330,6 +417,8 @@ def execute_frame_retrieve(
         "applied": applied,
         "assumptions": list(_ASSUMPTIONS),
     }
+    if duration is not None:
+        result["duration_sec"] = duration
     if missing:
         result["missing"] = missing
     return Observation(
@@ -556,18 +645,45 @@ def _parse_duration(text: str) -> float | None:
     seconds = float(match.group(3))
     return hours * 3600 + minutes * 60 + seconds
 
-def _read_limited(response: Any, max_bytes: int) -> bytes | None:
-    chunks: list[bytes] = []
+def _save_download(
+    response: Any, dest: Path, max_bytes: int, remaining: Callable[[], float],
+    *, reserve_retry: bool,
+) -> None:
+    try:
+        expected = int(response.headers.get("Content-Length", ""))
+    except ValueError:
+        expected = -1
+    if expected > max_bytes:
+        raise ExtractInputError("远程视频超过大小上限", "video_too_large")
+
+    read = getattr(response, "read1", response.read)
+    temporary_path = None
     total = 0
-    while True:
-        chunk = response.read(64 * 1024)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            return None
-        chunks.append(chunk)
-    return b"".join(chunks)
+    try:
+        with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as output:
+            temporary_path = Path(output.name)
+            while True:
+                seconds = remaining()
+                # HTTPResponse clears fp once Content-Length has been consumed.
+                sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+                if sock is not None:
+                    sock.settimeout(seconds / 2 if reserve_retry else seconds)
+                chunk = read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ExtractInputError("远程视频超过大小上限", "video_too_large")
+                output.write(chunk)
+        remaining()
+        if total < expected:
+            raise http.client.IncompleteRead(b"", expected - total)
+        if not total:
+            raise ExtractInputError("远程视频下载为空", "empty_video")
+        retry_file_busy(temporary_path.replace, dest)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 def _stamp(timestamp_sec: float) -> str:
     return f"t{timestamp_sec:.3f}".replace(".", "p")

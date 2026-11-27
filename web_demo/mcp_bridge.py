@@ -119,22 +119,8 @@ def local_image_content(session, name, payload):
 
 
 def create_presentation_server(session):
-    import asyncio
-    from mcp.server.lowlevel.server import Server
-    from mcp.types import Tool, ListToolsResult, CallToolResult, TextContent
-    from tool.mcp.media import call_with_images
-    tool_lock = asyncio.Lock()
-
-    async def list_tools(_ctx, _params):
-        return ListToolsResult(tools=[Tool(name=s.name, description=s.description, input_schema=s.input_schema) for s in session.list_specs()])
-
-    async def call_tool(_ctx, params):
-        arguments = params.arguments if isinstance(params.arguments, dict) else {}
-        async with tool_lock:
-            payload, images = await asyncio.to_thread(call_with_images, session, params.name, arguments)
-        return CallToolResult(content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False)), *images])
-
-    return Server("geoagent-presentation", on_list_tools=list_tools, on_call_tool=call_tool)
+    from tool.mcp.server import create_server
+    return create_server(session, name="geoagent-presentation")
 
 
 def geocode_result() -> None:

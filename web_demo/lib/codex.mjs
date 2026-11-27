@@ -156,6 +156,35 @@ export function selectExtraHighEffort(models) {
   return {model:DEFAULT_LIVE_MODEL,effort:'xhigh'};
 }
 
+function videoDownloadFields(data) {
+  const fields = {};
+  if (data?.stage === 'download') fields.stage = 'download';
+  if (['resolve', 'connect', 'tls_handshake', 'before_headers', 'response', 'read_body'].includes(data?.transport_stage)) {
+    fields.transportStage = data.transport_stage;
+  }
+  if (data?.endpoint_host === 'upload.wikimedia.org') fields.endpointHost = data.endpoint_host;
+  if (data?.retry_transport === 'system_curl') fields.retryTransport = 'system_curl';
+  if (Number.isSafeInteger(data?.retry_count) && data.retry_count >= 0) fields.retryCount = data.retry_count;
+  if (Number.isInteger(data?.http_status) && data.http_status >= 100 && data.http_status <= 599) {
+    fields.httpStatus = data.http_status;
+  }
+  if (['timeout', 'tls_eof', 'remote_disconnected', 'tls_certificate_failed', 'tls_error',
+    'network_error', 'dns_resolution_failed', 'connection_refused', 'provider_error', 'http_error',
+    'video_not_found', 'rate_limited', 'authentication_failed', 'permission_denied', 'cancelled'].includes(data?.error_code)) {
+    fields.errorCode = data.error_code;
+  }
+  return fields;
+}
+
+function videoDownloadDiagnostics(data) {
+  const fields = videoDownloadFields(data);
+  if (Array.isArray(data?.attempts)) {
+    const attempts = data.attempts.slice(-4).map(videoDownloadFields).filter(entry => Object.keys(entry).length);
+    if (attempts.length) fields.attempts = attempts;
+  }
+  return Object.keys(fields).length ? { diagnostics: fields } : {};
+}
+
 export function toPublicTool(item, completed, redact) {
   let payload = null;
   try {
@@ -170,7 +199,8 @@ export function toPublicTool(item, completed, redact) {
   return { id: item.id, name: item.tool, status: !completed ? 'running' : failed ? 'failed' : 'completed',
     purpose: redact(item.arguments?.purpose || '').slice(0, 600),
     summary: redact(!completed ? '正在调用真实 MCP 工具' : failed ? payload?.error || item.error?.message || '工具未返回有效结果' : restricted ? `页面受限（${restricted}），未取得可用于核验的正文` : empty ? '查询完成，但没有匹配结果；不能作为支持候选的证据' : coverage===false ? '本次查询范围内未发现可用街景；不代表整个区域没有覆盖' : frames ? `已向 Agent 交付 ${frames} 张实际图像，仍需核验是否匹配目标` : coverage===true ? '已发现街景影像；尚需截图取得实际画面' : '已取得工具返回，交由 Agent 核验').slice(0, 1000),
-    durationMs: item.durationMs ?? null };
+    durationMs: item.durationMs ?? null,
+    ...(completed && item.tool === 'video_frame_extract__frame_retrieve' ? videoDownloadDiagnostics(payload?.diagnostics) : {}) };
 }
 
 export { exec };

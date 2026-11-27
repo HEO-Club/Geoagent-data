@@ -6,11 +6,16 @@ import ipaddress
 import http.client
 import json
 import os
+import re
 import socket
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
+
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 
 _DOH_CACHE: dict[str, tuple[float, set[str]]] = {}
 _FAKE_IP = ipaddress.ip_network('198.18.0.0/15')
@@ -32,13 +37,19 @@ def _doh_addresses(host: str) -> set[str]:
         def redirect_request(self, *args, **kwargs):
             return None
     try:
-        with urllib.request.build_opener(NoRedirect()).open(request, timeout=8) as response:
-            data = json.loads(response.read(65537))
+        data = read_with_retry(request, timeout=8, opener=urllib.request.build_opener(NoRedirect()).open,
+                               read=lambda response: json.loads(response.read(65537)))
         addresses = {str(row['data']) for row in data.get('Answer', []) if row.get('type') in (1, 28)}
-        if data.get('Status') != 0 or not addresses or any(not _is_public_address(a) for a in addresses):
-            raise ValueError('non-public or empty DNS answer')
+        if data.get('Status') != 0 or not addresses:
+            raise DnsResolutionError('独立公网 DNS 未返回可用地址')
+        _check_public_addresses(addresses)
+    except UnsafeHttpUrlError:
+        raise
     except Exception as exc:
-        raise UnsafeHttpUrlError('独立公网 DNS 解析失败；未放行虚拟/私网地址') from exc
+        code, detail = classify_network_error(exc)
+        if code == 'network_error':
+            raise DnsResolutionError('独立公网 DNS 查询失败') from exc
+        raise DnsResolutionError(f'独立公网 DNS 请求失败：{detail}', code) from exc
     if len(_DOH_CACHE) >= 128:
         _DOH_CACHE.clear()
     _DOH_CACHE[host] = (time.monotonic() + 60, addresses)
@@ -61,15 +72,31 @@ def _page_addresses(host: str, port: int) -> set[str]:
 
 def require_public_page_url(url: str) -> str:
     """Page-only Fake-IP compatibility; generic URL validation stays strict."""
+    url = normalize_http_url(url)
     _validate_url(url, resolver=_page_addresses)
     return url
+
+
+class HeaderDeadline(urllib.request.BaseHandler):
+    """Keep redirects inside the same request-header time budget."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+
+    def http_request(self, request: urllib.request.Request) -> urllib.request.Request:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("等待 HTTP 响应已达到时间上限")
+        request.timeout = min(request.timeout, remaining)
+        return request
+
+    https_request = http_request
 
 
 def _pinned_connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
     host, port = address
     addresses = _page_addresses(host, port)
-    if not addresses or any(not _is_public_address(a) for a in addresses):
-        raise UnsafeHttpUrlError('连接目标不是公网地址')
+    _check_public_addresses(addresses)
     last = None
     deadline = time.monotonic() + (float(timeout) if isinstance(timeout, (float, int)) else 30.0)
     ordered = sorted(addresses)
@@ -84,16 +111,41 @@ def _pinned_connect(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_addr
     raise last or OSError('public connection failed')
 
 
+@contextmanager
+def _io_phase(name):
+    """Keep the most specific observed phase on the original network error."""
+    try:
+        yield
+    except (OSError, http.client.HTTPException) as exc:
+        if not hasattr(exc, "page_transport_stage"):
+            exc.page_transport_stage = name
+        raise
+
+
 class PinnedHTTPConnection(http.client.HTTPConnection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._create_connection = _pinned_connect
 
+    def connect(self):
+        with _io_phase("connect"):
+            super().connect()
 
-class PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._create_connection = _pinned_connect
+    def send(self, data):
+        with _io_phase("send_request"):
+            return super().send(data)
+
+    def getresponse(self):
+        with _io_phase("wait_headers"):
+            return super().getresponse()
+
+
+class PinnedHTTPSConnection(http.client.HTTPSConnection, PinnedHTTPConnection):
+    def connect(self):
+        # HTTPSConnection calls super().connect() for TCP, then wraps the socket
+        # using the original hostname and SSL context for TLS verification.
+        with _io_phase("tls_handshake"):
+            super().connect()
 
 
 class PublicPageHTTPHandler(urllib.request.HTTPHandler):
@@ -112,6 +164,52 @@ class PublicPageHTTPSHandler(urllib.request.HTTPSHandler):
 class UnsafeHttpUrlError(ValueError):
     """The URL can reach a local, private, reserved, or otherwise unsafe host."""
 
+    error_code = "unsafe_url"
+    dns_address_class: str | None = None
+
+
+class DnsResolutionError(UnsafeHttpUrlError):
+    """Resolution failed before the downloader could verify a public address."""
+
+    def __init__(self, message: str, code: str = "dns_resolution_failed") -> None:
+        super().__init__(message)
+        self.error_code = code
+
+
+class InvalidHttpUrlError(UnsafeHttpUrlError):
+    error_code = "invalid_url"
+
+
+def normalize_http_url(value: str) -> str:
+    """Encode an HTTP IRI for urllib while preserving existing URI escapes."""
+    try:
+        parts = urllib.parse.urlsplit(value)
+        host, port = parts.hostname, parts.port
+        if parts.scheme not in {"http", "https"} or not host:
+            raise InvalidHttpUrlError("url 必须是 http 或 https 地址")
+        if parts.username is not None or parts.password is not None:
+            raise UnsafeHttpUrlError("URL 不允许包含用户名或密码")
+        if ":" in host:
+            if "%" in host:
+                raise InvalidHttpUrlError("URL 不支持带接口标识的 IPv6 地址")
+            authority = f"[{ipaddress.IPv6Address(host)}]"
+        else:
+            # urllib percent-escapes non-ASCII bytes in redirect Location headers.
+            host = urllib.parse.unquote(host, errors="strict")
+            authority = host.encode("idna").decode("ascii")
+            if not re.fullmatch(r"[a-zA-Z0-9._-]+", authority):
+                raise InvalidHttpUrlError("URL 主机名无效")
+        if port is not None:
+            authority += f":{port}"
+        path = urllib.parse.quote(parts.path, safe="/%:@!$&'()*+,;=")
+        query = urllib.parse.quote(parts.query, safe="/?%:@!$&'()*+,;=")
+        fragment = urllib.parse.quote(parts.fragment, safe="/?%:@!$&'()*+,;=")
+    except UnsafeHttpUrlError:
+        raise
+    except ValueError as exc:
+        raise InvalidHttpUrlError("URL 编码、主机或端口无效") from exc
+    return urllib.parse.urlunsplit((parts.scheme, authority, path, query, fragment))
+
 
 def require_public_http_url(url: str) -> str:
     """Validate an HTTP(S) URL and every address currently returned by DNS.
@@ -121,6 +219,7 @@ def require_public_http_url(url: str) -> str:
     Redirect handlers must call this function again for every new target.
     """
 
+    url = normalize_http_url(url)
     _validate_url(url, resolver=_resolved_addresses)
     return url
 
@@ -143,11 +242,18 @@ def _validate_url(url: str, *, resolver) -> None:
         raise UnsafeHttpUrlError("URL 不允许访问本机或局域网主机")
 
     addresses = resolver(host, port or (443 if parsed.scheme.lower() == "https" else 80))
+    _check_public_addresses(addresses)
+
+
+def _check_public_addresses(addresses: set[str]) -> None:
     if not addresses:
-        raise UnsafeHttpUrlError("URL 主机没有可用地址")
-    unsafe = sorted(address for address in addresses if not _is_public_address(address))
-    if unsafe:
-        raise UnsafeHttpUrlError(f"URL 解析到非公网地址: {', '.join(unsafe)}")
+        raise DnsResolutionError("URL 主机没有可用地址")
+    kinds = {_is_public_address(address) for address in addresses}
+    if False in kinds:
+        mixed = True in kinds
+        error = UnsafeHttpUrlError("域名同时解析到公网和非公网地址" if mixed else "目标解析到非公网地址")
+        error.dns_address_class = "mixed_public_nonpublic" if mixed else "non_public"
+        raise error
 
 
 def _resolved_addresses(host: str, port: int) -> set[str]:
@@ -157,7 +263,7 @@ def _resolved_addresses(host: str, port: int) -> set[str]:
         try:
             answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
-            raise UnsafeHttpUrlError(f"URL 主机无法解析: {host}") from exc
+            raise DnsResolutionError("URL 主机 DNS 解析失败") from exc
         return {str(answer[4][0]).split("%", 1)[0] for answer in answers}
     return {str(literal)}
 
@@ -195,7 +301,8 @@ class PublicHttpRedirectHandler(urllib.request.HTTPRedirectHandler):
                 headers,
                 fp,
             )
-        (self._validator or require_public_http_url)(str(newurl))
+        newurl = normalize_http_url(str(newurl))
+        (self._validator or require_public_http_url)(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 

@@ -11,6 +11,25 @@ const tool = overrides => ({
   ...overrides,
 });
 
+test('completed video download receipts retain bounded retry evidence without URLs or raw transport details', () => {
+  const diagnostics = {retry_count:1, retry_transport:'private.exe', url:'PRIVATE_URL',
+    attempts:[{stage:'download', transport_stage:'tls_handshake', error_code:'timeout', retry_transport:'system_curl',
+      endpoint_host:'upload.wikimedia.org', request_headers:'PRIVATE_HEADER', retry_count:0}]};
+  const item = tool({tool:'video_frame_extract__frame_retrieve',
+    result:{content:[{type:'text', text:JSON.stringify({ok:true, diagnostics})}]}});
+  assert.deepEqual(toPublicTool(item, true, redact).diagnostics, {retryCount:1, attempts:[{
+    stage:'download', transportStage:'tls_handshake', errorCode:'timeout', endpointHost:'upload.wikimedia.org',
+    retryCount:0, retryTransport:'system_curl'}]});
+  assert.equal(toPublicTool(item, false, redact).diagnostics, undefined);
+  assert.equal(toPublicTool({...item, tool:'web_search__search'}, true, redact).diagnostics, undefined);
+
+  const failed = tool({tool:item.tool, result:{content:[{type:'text', text:JSON.stringify({ok:false, diagnostics:{
+    stage:'download', transport_stage:'response', retry_count:1, retry_transport:'system_curl', http_status:503,
+    endpoint_host:'PRIVATE_HOST', attempts:Array(10).fill({error_code:'tls_eof', url:'PRIVATE_URL'})}})}]}});
+  assert.deepEqual(toPublicTool(failed, true, redact).diagnostics, {stage:'download', transportStage:'response',
+    retryCount:1, retryTransport:'system_curl', httpStatus:503, attempts:Array(4).fill({errorCode:'tls_eof'})});
+});
+
 test('RESULT_SCHEMA is closed, requires the normalized public fields, and permits unknown coordinates', () => {
   const sample = normalizeResult({ location: 'Place', summary: 'Uncertain' });
   assert.equal(RESULT_SCHEMA.type, 'object');

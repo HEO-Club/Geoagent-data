@@ -41,6 +41,8 @@ class Observation:
     error: str | None = None
     error_code: str | None = None
     extensions: dict[str, Any] = field(default_factory=dict)
+    # Structured transport facts only. Never include request URLs, headers or bodies.
+    diagnostics: dict[str, Any] | None = None
 
 
 def declared_inputs(inputs: dict[str, Any], *names: str) -> dict[str, Any]:
