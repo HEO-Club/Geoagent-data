@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from tool._call_control import begin_overpass_poi_search
 from tool.contract import Observation, RuntimeContext
 from tool.geocode._nominatim import execute_geocode
 from tool.osm_query._overpass import (
@@ -51,6 +52,7 @@ def execute_poi_search(
             "类别或属性 POI 查询需要 area、bbox 或 center+radius_m；请先调用 geocode 获取范围",
             "needs_acquisition",
         )
+    begin_overpass_poi_search()
     return _overpass_search(
         "poi_search",
         prepared,

@@ -1,8 +1,9 @@
-"""geocode 共享执行器：高德正/逆地理编码，可选自建 Nominatim。"""
+"""geocode 共享执行器：高德和 OpenCage 正/逆地理编码。"""
 
 from __future__ import annotations
 
 import json
+from http.client import IncompleteRead
 import os
 import re
 import threading
@@ -10,9 +11,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from tool._call_control import current_call
 from tool._crs import (
     format_gcj02_lonlat,
     is_gcj02,
@@ -23,12 +25,16 @@ from tool._crs import (
 )
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
+from tool._serpapi_budget import BudgetError, run_search
 from tool.contract import Observation, RuntimeContext, declared_inputs
 
 _DEFAULT_TOP_K = 10
 _TOP_K_MIN = 1
 _TOP_K_MAX = 50
 _PROVIDER_AMAP = "amap"
+_PROVIDER_OPENCAGE = "opencage"
 _PROVIDER_NOMINATIM = "nominatim"
 _PROVIDER_SERPAPI = "serpapi_maps"
 _CRS_GCJ02 = "gcj02"
@@ -83,9 +89,13 @@ class GeocodeInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实地理编码服务未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(
+        self, message: str, error_code: str = "engine_unavailable", *,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics or {}
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -125,6 +135,8 @@ class GeocodeRequest:
     city: str | None = None
     bbox: BBox | None = None
     location: GeoPoint | None = None
+    country_code: str | None = None
+    language: str | None = None
 
 @runtime_checkable
 class GeocodeProvider(Protocol):
@@ -183,6 +195,7 @@ class AmapGeocodeProvider:
             headers={"Accept": "application/json"},
             timeout_sec=self._timeout_sec,
             error_prefix=error_prefix,
+            replay_after_send=False,
         )
         if not isinstance(raw, dict):
             raise EngineUnavailableError(f"{error_prefix} 回执不是 JSON 对象")
@@ -206,14 +219,17 @@ class SerpApiMapsGeocodeProvider:
     def lookup(self, request: GeocodeRequest) -> dict[str, Any]:
         from tool.web_search._search import _http_json as search_json, EngineUnavailableError as SearchError
         if request.direction == _DIRECTION_REVERSE:
-            raise EngineUnavailableError('serpapi_maps 仅支持地名查询；逆地理编码请配置 Nominatim 后端', 'unsupported_direction')
+            raise EngineUnavailableError('serpapi_maps 仅支持地名查询；逆地理编码可用 provider=global', 'unsupported_direction')
         query = request.query + (f', {request.city}' if request.city else '')
         params = {'engine': 'google_maps', 'type': 'search', 'q': query, 'hl': 'en', 'api_key': self._api_key}
+        if request.country_code:
+            params['gl'] = request.country_code.lower()
         url = 'https://serpapi.com/search.json?' + urllib.parse.urlencode(params)
         try:
-            raw = search_json(url, headers={'Accept': 'application/json'}, timeout_sec=self._timeout_sec, error_prefix='SerpAPI Maps')
+            raw = search_json(url, headers={'Accept': 'application/json'},
+                              timeout_sec=_remaining_http_timeout(self._timeout_sec), error_prefix='SerpAPI Maps')
         except SearchError as exc:
-            raise EngineUnavailableError(str(exc)) from exc
+            raise EngineUnavailableError(str(exc), exc.error_code, diagnostics=exc.diagnostics) from exc
         if not isinstance(raw, dict):
             raise EngineUnavailableError('SerpAPI Maps 回执不是 JSON 对象')
         place = raw.get('place_results')
@@ -255,8 +271,6 @@ class NominatimGeocodeProvider:
         self._throttle_public = throttle_public
 
     def lookup(self, request: GeocodeRequest) -> dict[str, Any]:
-        if self._throttle_public:
-            _nominatim_throttle()
         if request.direction == _DIRECTION_REVERSE:
             if request.location is None:
                 raise EngineUnavailableError("逆地理编码缺少 location")
@@ -281,6 +295,8 @@ class NominatimGeocodeProvider:
                 )
                 params["bounded"] = "1"
             path = "search"
+            if request.country_code:
+                params["countrycodes"] = request.country_code.lower()
         url = _append_query(f"{self._endpoint}/{path}", urllib.parse.urlencode(params))
         raw = _http_json(
             url,
@@ -290,6 +306,7 @@ class NominatimGeocodeProvider:
             },
             timeout_sec=self._timeout_sec,
             error_prefix="Nominatim",
+            opener=_open_public_nominatim if self._throttle_public else None,
         )
         if isinstance(raw, list):
             return {"nominatim": [item for item in raw if isinstance(item, dict)]}
@@ -308,8 +325,9 @@ def execute_geocode(
     """在地名、地址和坐标表达之间查询映射。"""
 
     del purpose
+    diagnostics = {"stage": "configuration"}
     try:
-        inputs = declared_inputs(inputs, "query", "area", "direction", "language", "top_k")
+        inputs = declared_inputs(inputs, "query", "area", "direction", "language", "top_k", "provider", "country_code")
         query = _parse_query(inputs.get("query"))
         if not query:
             raise GeocodeInputError("缺少必填输入 query", "missing_input")
@@ -317,8 +335,14 @@ def execute_geocode(
         area = _parse_area(_resolve_area(inputs.get("area"), ctx))
         top_k = _parse_top_k(None)
         direction, location = _resolve_lookup(direction_in, query)
-        provider = _resolve_provider(ctx)
+        country_code = inputs.get("country_code")
+        if country_code is not None:
+            if not isinstance(country_code, str) or not re.fullmatch(r"[A-Za-z]{2}", country_code.strip()):
+                raise GeocodeInputError("country_code 必须为两位国家或地区代码", "invalid_country_code")
+            country_code = country_code.strip().upper()
+        provider = _resolve_provider(ctx, inputs.get("provider"), country_code, area, location, query)
         provider_name = _provider_name(provider)
+        diagnostics = {"provider": provider_name, "stage": "geocode"}
         native_crs = _provider_crs(provider)
         city, bbox, unused = _route_area(area, direction=direction, provider_name=provider_name)
         request = GeocodeRequest(
@@ -328,15 +352,28 @@ def execute_geocode(
             city=city,
             bbox=bbox,
             location=location,
+            country_code=country_code,
+            language=_optional_str(inputs.get("language")) if provider_name == _PROVIDER_OPENCAGE else None,
         )
-        payload = provider.lookup(request)
+        budget = None
+        if isinstance(provider, SerpApiMapsGeocodeProvider):
+            if direction == _DIRECTION_REVERSE:
+                raise EngineUnavailableError("SerpAPI Maps 不支持逆地理编码，可用 provider=global", "unsupported_direction")
+            request_key = asdict(request)
+            request_key.pop("language")
+            payload, budget = run_search(
+                ctx, service="maps", api_key=provider._api_key, request_key=request_key,
+                fetch=lambda: provider.lookup(request),
+            )
+        else:
+            payload = provider.lookup(request)
         hits = _normalize_results(
             payload,
             provider_name=provider_name,
             crs=native_crs,
             reverse_point=location,
         )
-        return _ok(
+        observation = _ok(
             hits[:top_k],
             provider_name=provider_name,
             crs=_CRS_WGS84,
@@ -349,10 +386,16 @@ def execute_geocode(
             location=location,
             unused=unused,
         )
+        if observation.result is not None and budget:
+            observation.result["applied"]["serpapi_budget"] = budget
+        observation.diagnostics = diagnostics
+        return observation
     except GeocodeInputError as exc:
         return _fail(str(exc), exc.error_code)
-    except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+    except (EngineUnavailableError, BudgetError) as exc:
+        if isinstance(exc, EngineUnavailableError):
+            diagnostics.update(exc.diagnostics)
+        return Observation(ok=False, error=str(exc), error_code=exc.error_code, diagnostics=diagnostics)
 
 def _ok(
     results: list[dict[str, Any]],
@@ -417,7 +460,7 @@ def _route_area(
     direction: str,
     provider_name: str,
 ) -> tuple[str | None, BBox | None, dict[str, Any]]:
-    """按后端能力选用 city/viewbox；其余几何记入 unsupported，不静默 geocode。"""
+    """按后端能力选用地名和范围；其余几何记入 unsupported。"""
 
     unused: dict[str, Any] = {}
     if area.unsupported is not None:
@@ -441,6 +484,8 @@ def _route_area(
         bbox = area.bbox
         if area.text:
             unused["area_text"] = area.text
+    elif provider_name == _PROVIDER_OPENCAGE:
+        city, bbox = area.text, area.bbox
     else:
         city = area.text
         if area.bbox is not None:
@@ -480,16 +525,25 @@ def _parse_query(raw: Any) -> str:
         return ""
     if isinstance(raw, str):
         return raw.strip()
+    if isinstance(raw, (list, tuple)) and len(raw) == 2 and all(
+        isinstance(value, (int, float)) and not isinstance(value, bool) for value in raw
+    ):
+        raw = {"lat": raw[0], "lon": raw[1]}
+    if isinstance(raw, dict):
+        point = _center_from_mapping(raw)
+        if point is None:
+            raise GeocodeInputError("query 坐标不在有效范围内或缺少经纬度", "invalid_query")
+        return f"{point.lon},{point.lat}"
     if isinstance(raw, list):
         parts: list[str] = []
         for item in raw:
             if not isinstance(item, str):
-                raise GeocodeInputError("query 必须是字符串或字符串列表", "invalid_query")
+                raise GeocodeInputError("query 必须是地名、地址或有效坐标", "invalid_query")
             stripped = item.strip()
             if stripped:
                 parts.append(stripped)
         return " ".join(parts)
-    raise GeocodeInputError("query 必须是字符串或字符串列表", "invalid_query")
+    raise GeocodeInputError("query 必须是地名、地址或有效坐标", "invalid_query")
 
 def _parse_coordinate_query(raw: str) -> GeoPoint | None:
     text = raw.strip()
@@ -659,7 +713,27 @@ def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
         return None
     return tuple(points)
 
-def _resolve_provider(ctx: RuntimeContext | None) -> GeocodeProvider:
+def _mainland_lookup(country_code: str | None, area: ParsedArea, location: GeoPoint | None, query: str) -> bool:
+    from tool._region import is_mainland_china
+    from tool.geocode._mainland_text import has_mainland_locality
+
+    if country_code:
+        return country_code == "CN"
+    point = location or area.center
+    if point is not None:
+        return is_mainland_china(point.lon, point.lat)
+    if area.bbox is not None:
+        box = area.bbox
+        return is_mainland_china((box.west + box.east) / 2, (box.south + box.north) / 2)
+    if area.polygon:
+        lon, lat = area.polygon[0]
+        return is_mainland_china(lon, lat)
+    return has_mainland_locality(area.text or query)
+
+
+def _resolve_provider(ctx, hint, country_code, area, location, query) -> GeocodeProvider:
+    if hint is not None and hint not in ("auto", "global", "amap", "nominatim", "serpapi_maps"):
+        raise GeocodeInputError("未知地理编码 provider", "invalid_provider")
     extras = ctx.extras if ctx is not None else {}
     injected = extras.get("geocode_provider")
     if injected is not None:
@@ -669,11 +743,32 @@ def _resolve_provider(ctx: RuntimeContext | None) -> GeocodeProvider:
     _load_dotenv()
     if not _allow_real_api():
         raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实地理编码 API")
-    name = _env_value("GEOCODE_PROVIDER", _PROVIDER_AMAP).lower()
+    configured = _env_value("GEOCODE_PROVIDER", _PROVIDER_AMAP).lower()
+    name = hint or "auto"
+    if name == "auto":
+        name = configured if configured != "auto" else _PROVIDER_AMAP
+        if name == _PROVIDER_AMAP and not _mainland_lookup(country_code, area, location, query):
+            name = "global"
+    if name == "global":
+        key = _env_value("OPENCAGE_API_KEY", "")
+        if not key:
+            raise EngineUnavailableError(
+                "未配置 OPENCAGE_API_KEY", diagnostics={"provider": _PROVIDER_OPENCAGE},
+            )
+        try:
+            from tool.geocode._opencage import OpenCageGeocodeProvider
+        except ModuleNotFoundError as exc:
+            raise EngineUnavailableError(
+                "OpenCage Python 依赖未安装，请按 requirements.txt 安装",
+                diagnostics={"provider": _PROVIDER_OPENCAGE},
+            ) from exc
+        return OpenCageGeocodeProvider(api_key=key, timeout_sec=_env_timeout("OPENCAGE_TIMEOUT_SEC"))
     if name == _PROVIDER_SERPAPI:
         key = _env_value('SERPAPI_API_KEY', '') or _env_value('SERPAPI_KEY', '')
         if not key:
-            raise EngineUnavailableError('未配置 SERPAPI_API_KEY 或 SERPAPI_KEY')
+            raise EngineUnavailableError(
+                '未配置 SERPAPI_API_KEY 或 SERPAPI_KEY', diagnostics={"provider": _PROVIDER_SERPAPI},
+            )
         return SerpApiMapsGeocodeProvider(api_key=key, timeout_sec=_env_timeout('SERPAPI_TIMEOUT_SEC'))
     if name == _PROVIDER_NOMINATIM:
         return _build_nominatim_provider()
@@ -681,7 +776,9 @@ def _resolve_provider(ctx: RuntimeContext | None) -> GeocodeProvider:
         raise EngineUnavailableError(f"未知 GEOCODE_PROVIDER: {name}")
     api_key = _amap_api_key()
     if not api_key:
-        raise EngineUnavailableError("未配置 AMAP_WEB_KEY 或 AMAP_API_KEY")
+        raise EngineUnavailableError(
+            "未配置 AMAP_WEB_KEY 或 AMAP_API_KEY", diagnostics={"provider": _PROVIDER_AMAP},
+        )
     return AmapGeocodeProvider(
         api_key=api_key,
         endpoint=_env_value("AMAP_GEOCODE_ENDPOINT", _DEFAULT_AMAP_ENDPOINT),
@@ -691,11 +788,14 @@ def _resolve_provider(ctx: RuntimeContext | None) -> GeocodeProvider:
 def _build_nominatim_provider() -> NominatimGeocodeProvider:
     endpoint = os.environ.get("GEOCODE_NOMINATIM_ENDPOINT", "").strip()
     if not endpoint:
-        raise EngineUnavailableError("未配置 GEOCODE_NOMINATIM_ENDPOINT")
+        raise EngineUnavailableError(
+            "未配置 GEOCODE_NOMINATIM_ENDPOINT", diagnostics={"provider": _PROVIDER_NOMINATIM},
+        )
     public = _is_public_nominatim(endpoint)
     if public and not _allow_public_nominatim():
         raise EngineUnavailableError(
-            "拒绝公共 Nominatim 实例；请配置自建 GEOCODE_NOMINATIM_ENDPOINT"
+            "拒绝公共 Nominatim 实例；请配置自建 GEOCODE_NOMINATIM_ENDPOINT",
+            diagnostics={"provider": _PROVIDER_NOMINATIM},
         )
     user_agent = (
         os.environ.get("GEOCODE_NOMINATIM_USER_AGENT", "").strip()
@@ -721,14 +821,30 @@ def _allow_public_nominatim() -> bool:
     raw = os.environ.get("GEOCODE_ALLOW_PUBLIC_NOMINATIM", "").strip().lower()
     return raw in {"1", "true", "yes", "on"}
 
-def _nominatim_throttle() -> None:
+def _open_public_nominatim(request: urllib.request.Request, *, timeout: float):
+    """Reserve a public Nominatim request slot for each actual HTTP attempt."""
     global _NOMINATIM_LAST_REQUEST_MONOTONIC
-    with _NOMINATIM_LOCK:
+    deadline = time.monotonic() + timeout
+    if not _NOMINATIM_LOCK.acquire(timeout=timeout):
+        raise EngineUnavailableError("Nominatim 请求等待已超时", "timeout")
+    try:
         now = time.monotonic()
-        wait = 1.0 - (now - _NOMINATIM_LAST_REQUEST_MONOTONIC)
+        wait = 1.05 - (now - _NOMINATIM_LAST_REQUEST_MONOTONIC)
         if wait > 0:
-            time.sleep(wait)
+            if wait >= deadline - now:
+                raise EngineUnavailableError("Nominatim 请求等待已超时", "timeout")
+            control = current_call.get()
+            if control:
+                control.cancelled.wait(wait)
+            else:
+                time.sleep(wait)
+        remaining = _remaining_http_timeout(deadline - time.monotonic())
+        if remaining <= 0:
+            raise EngineUnavailableError("Nominatim 请求等待已超时", "timeout")
         _NOMINATIM_LAST_REQUEST_MONOTONIC = time.monotonic()
+    finally:
+        _NOMINATIM_LOCK.release()
+    return urllib.request.urlopen(request, timeout=remaining)
 
 def _provider_name(provider: GeocodeProvider) -> str:
     return str(getattr(provider, "name", "injected"))
@@ -764,30 +880,49 @@ def _parse_timeout(raw: str, default: float) -> float:
             return value
     return default
 
+def _remaining_http_timeout(timeout_sec: float) -> float:
+    control = current_call.get()
+    if control is not None:
+        if reason := control.stop_reason():
+            raise EngineUnavailableError(*reason)
+        if control.deadline is not None:
+            remaining = control.deadline - time.monotonic()
+            if remaining <= 0:
+                raise EngineUnavailableError(control.timeout_message, "timeout")
+            return min(timeout_sec, remaining)
+    return timeout_sec
+
 def _http_json(
     url: str,
     *,
     headers: dict[str, str],
     timeout_sec: float,
     error_prefix: str,
+    replay_after_send: bool = True,
+    max_attempts: int = 2,
+    opener=None,
 ) -> Any:
     request = urllib.request.Request(url, method="GET")
     for key, value in headers.items():
         request.add_header(key, value)
+    diagnostics = {}
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            raw = json.loads(response.read().decode("utf-8"))
+        timeout = _remaining_http_timeout(timeout_sec)
+        body = read_with_retry(request, timeout=timeout, read=lambda response: response.read(),
+                               opener=opener, replay_after_send=replay_after_send,
+                               max_attempts=max_attempts, diagnostics=diagnostics)
+        raw = json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        exc.close()
         raise EngineUnavailableError(
-            f"{error_prefix} HTTP {exc.code}: {detail[:200]}",
+            f"{error_prefix} HTTP {exc.code}",
+            diagnostics={**diagnostics, "http_status": exc.code},
         ) from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(
-            f"{error_prefix} 网络失败: {exc.reason}",
-        ) from exc
-    except (json.JSONDecodeError, TimeoutError, OSError) as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
+    except (IncompleteRead, OSError) as exc:
+        code, detail = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}：{detail}", code, diagnostics=diagnostics) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON", diagnostics=diagnostics) from exc
     if isinstance(raw, dict) and raw.get("error") and "display_name" not in raw:
         error = raw.get("error")
         if error and error != "Unable to geocode":

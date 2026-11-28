@@ -36,7 +36,9 @@ export function decodeImage(image) {
 export function validateRequest(body, skills) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('请求格式不正确');
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-  if ((!prompt && !body.image) || prompt.length > 20000) throw new Error('请输入问题或上传图片，文字不超过 20,000 字符');
+  if (body.images !== undefined && (!Array.isArray(body.images) || body.images.length > 8)) throw new Error('images 必须为数组，最多 8 张同地点照片');
+  if (body.image && body.images !== undefined) throw new Error('请只使用 image 或 images 中的一个字段');
+  if ((!prompt && !body.image && !body.images?.length) || prompt.length > 20000) throw new Error('请输入问题或上传图片，文字不超过 20,000 字符');
   if (!['live', 'demo'].includes(body.mode)) throw new Error('请选择真实运行或演示模式');
   if (body.mode === 'live' && body.consent !== true) throw new Error('请先确认图片发送给 Codex 模型及公开查询的使用授权');
   const selected = body.skills ?? [];
@@ -49,6 +51,9 @@ export function normalizeResult(raw) {
   const c = raw.coordinates;
   const coordinates = c && Number.isFinite(c.lat) && Number.isFinite(c.lon) && Math.abs(c.lat) <= 90 && Math.abs(c.lon) <= 180 ? { lat: c.lat, lon: c.lon } : null;
   return { location: raw.location.slice(0, 1000), summary: raw.summary.slice(0, 12000), coordinates,
+    administrativeArea:raw.administrativeArea ? Object.fromEntries(
+      ['country','region','city','district'].map(level=>[level,
+        typeof raw.administrativeArea[level]==='string' ? raw.administrativeArea[level].trim().slice(0,200) || null : null])) : null,
     confidence: ['high', 'medium', 'low', 'unknown'].includes(raw.confidence) ? raw.confidence : 'unknown',
     evidence: Array.isArray(raw.evidence) ? raw.evidence.filter(x => typeof x === 'string').slice(0, 20) : [],
     limitations: Array.isArray(raw.limitations) ? raw.limitations.filter(x => typeof x === 'string').slice(0, 20) : [],

@@ -46,6 +46,7 @@ def test_package_excludes_secrets_and_history(tmp_path):
         names = archive.namelist()
         assert "web_demo/server.mjs" in names
         assert "tool/mcp/server.py" in names
+        assert "tool/geocode/mainland_admin_names.json" in names
         assert "web_demo/public/world-land.geojson" in names
         assert not any((".env" in n and n != ".env.example") or n.startswith("data/") or "auth.json" in n or "test-results/" in n or "__pycache__" in n for n in names)
         import re
@@ -66,6 +67,26 @@ def test_coordinate_items_have_an_explicit_numeric_shape(tmp_path):
     result = session.call("distance_bearing_calculator__distance", {"purpose": "测试声明的对象坐标", "points": [{"lon": 0, "lat": 0}, {"lon": 0, "lat": 1}], "unit": "km"})
     assert result["ok"] is True
     assert abs(result["result"]["value"] - 110.57438855779878) < 0.0001
+
+
+def test_image_region_schema_accepts_explicit_coordinate_space_in_both_servers(tmp_path):
+    from jsonschema import Draft202012Validator
+    from tool.mcp.session import McpSession
+
+    session = McpSession(workspace_dir=tmp_path)
+    workbench = bridge.presentation_specs(session.specs)
+    box = {"x1": 0, "y1": 0, "x2": 1, "y2": 1}
+    for operation in ("crop", "zoom", "enhance"):
+        name = f"image_edit__{operation}"
+        schema = session.specs[name].input_schema["properties"]["region"]
+        assert workbench[name].input_schema["properties"]["region"] == schema
+        validator = Draft202012Validator(schema)
+        for space in ("pixels", "normalized", "auto"):
+            validator.validate({**box, "coordinate_space": space})
+        validator.validate(box)
+        validator.validate([0, 0, 20, 30])
+        validator.validate("registered_region")
+        assert not validator.is_valid({**box, "coordinate_space": "unknown"})
 
 
 def test_local_crop_returns_actual_pixels_to_model_but_not_arbitrary_files(tmp_path, monkeypatch):
@@ -123,8 +144,10 @@ def test_real_stdio_mcp_transports_crop_image_content(tmp_path):
     from mcp.client.stdio import stdio_client
     image = tmp_path / "fixture.png"
     Image.new("RGB", (60, 40), (80, 130, 180)).save(image)
+    second = tmp_path / "other-view.png"
+    Image.new("RGB", (120, 80), (180, 130, 80)).save(second)
     env = {**os.environ, "GEOAGENT_MCP_WORKSPACE": str(tmp_path / "runtime"), "GEOAGENT_MCP_FILE_ROOTS": str(tmp_path),
-           "GEOAGENT_MCP_IMAGES": str(image), "ALLOW_REAL_TOOL_API": "false", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+           "GEOAGENT_MCP_IMAGES": f"{image};{second}", "ALLOW_REAL_TOOL_API": "false", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     async def check():
         params = StdioServerParameters(command=sys.executable, args=[str(ROOT / "web_demo/mcp_bridge.py")], env=env)
         async with stdio_client(params) as (read, write):
@@ -134,6 +157,9 @@ def test_real_stdio_mcp_transports_crop_image_content(tmp_path):
                 assert result.is_error is not True
                 assert [block.type for block in result.content] == ["text", "image"]
                 assert result.content[1].mime_type == "image/jpeg"
+                other = await client.call_tool("image_edit__crop", {"purpose": "检查第二视角", "image": "input_0002", "region": [60, 40, 110, 70]})
+                assert other.is_error is not True
+                assert [block.type for block in other.content] == ["text", "image"]
     asyncio.run(check())
 
 

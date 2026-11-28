@@ -19,6 +19,7 @@ from tool.osm_query._query import (
     _KIND_AROUND_POINT,
     _KIND_BBOX,
     _RELATION_AREA_OFFSET,
+    _check_call_control,
     _fmt_num,
     _map_feature_type,
     _tag_filters,
@@ -50,7 +51,7 @@ _URBAN_FILTERS = ('["building"]', '["landuse"="residential"]')
 _LANDUSE_NOTE = "缺少建成区面，不能据此判断没有城区"
 _PARTIAL_NOTE = "还有未扫描范围，见 unscanned_bbox"
 _DOWNLOAD_FALLBACK_CODES = frozenset(
-    {"provider_error", "rate_limited", "network_error", "timeout"}
+    {"provider_error", "rate_limited", "network_error", "connection_refused", "timeout"}
 )
 
 
@@ -177,6 +178,7 @@ class _DemSession:
     def cover(self, bbox: BBox) -> None:
         """保证 bbox 内可以采样。过大的外接矩形留给各小块。"""
 
+        _check_call_control()
         padded = _pad_bbox(bbox, _SAMPLE_M)
         if (padded.east - padded.west) > _DEM_MAX_DEG or (padded.north - padded.south) > _DEM_MAX_DEG:
             return
@@ -449,6 +451,7 @@ def _cover(bounds: BBox, within_m: int) -> list[BBox]:
     olon = within_m / _m_per_deg_lon(mid)
     tiles: list[BBox] = []
     for i in range(n_lat):
+        _check_call_control()
         for j in range(n_lon):
             south = bounds.south + i * dlat
             north = south + dlat
@@ -508,6 +511,7 @@ def _scan(
     dem: Any | None,
     depth: int,
 ) -> tuple[list[dict[str, Any]], int]:
+    _check_call_control()
     if not budget.take():
         budget.unscanned.append(tile)
         budget.partial = True
@@ -832,6 +836,7 @@ def _distance_m(left: list[tuple[float, float]], right: list[tuple[float, float]
     best = math.inf
     for poly, other in ((left, right), (right, left)):
         for index in range(len(other) - 1):
+            _check_call_control()
             for point in poly:
                 best = min(best, _point_segment_m(point, other[index], other[index + 1]))
     return best

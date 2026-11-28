@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import http.client
 import os
 import re
 import time
@@ -15,7 +16,10 @@ from typing import Any, Protocol, runtime_checkable
 
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._call_control import CallControl, OSM_CALL_BUDGET_SECONDS, OSM_TIMEOUT_MESSAGE, current_call
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.osm_query._regional import DRESEL_ENDPOINTS, circle_bounds, dresel_endpoint_for_bbox
 
 _PROVIDER_OVERPASS = "overpass"
 _CRS_WGS84 = "wgs84"
@@ -63,21 +67,25 @@ _LIMIT_MIN = 1
 _LIMIT_MAX = 10000
 _DEFAULT_MAXSIZE = 33_554_432
 _HTTP_TIMEOUT_PAD_SEC = 5.0
+_PUBLIC_MIRROR_TIMEOUT_SEC = 8.0
 _PUBLIC_OVERPASS_HOSTS = frozenset(
     {
         "overpass-api.de",
         "overpass.kumi.systems",
         "overpass.private.coffee",
         "maps.mail.ru",
+        "ovp.dresel.systems",
     }
 )
 _FAILOVER_ERROR_CODES = frozenset(
-    {"provider_error", "rate_limited", "network_error", "timeout"}
+    {"provider_error", "rate_limited", "network_error", "timeout",
+     "dns_resolution_failed", "connection_refused", "tls_eof", "remote_disconnected"}
 )
 _RETRY_ATTEMPTS = 3
 _RETRY_DELAYS_SEC = (15.0, 30.0)
 _COORD_SPLIT_RE = re.compile(r"[,;，、\s]+")
 _TIMEOUT_RE = re.compile(r"\[timeout\s*:\s*(\d+)\s*\]", re.IGNORECASE)
+_ROAD_FILTER_RE = re.compile(r"""\[\s*(?:"highway"|'highway'|highway)\s*(?=[=!~\]])""")
 _MAXSIZE_RE = re.compile(r"\[maxsize\s*:\s*(\d+)\s*\]", re.IGNORECASE)
 _OUT_RE = re.compile(r"\[out\s*:\s*([^\]]+)\]", re.IGNORECASE)
 _BBOX_FILTER_RE = re.compile(
@@ -191,9 +199,19 @@ class OsmQueryInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实 Overpass 服务未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(
+        self, message: str, error_code: str = "engine_unavailable", *, http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.http_status = http_status
+        self.diagnostics: dict[str, Any] = {}
+
+
+def _check_call_control() -> None:
+    control = current_call.get()
+    if control and (stopped := control.stop_reason()):
+        raise EngineUnavailableError(*stopped)
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -236,6 +254,13 @@ class QueryScope:
     polygon: tuple[tuple[float, float], ...] | None = None
     applied: Any = None
 
+    def routing_bounds(self) -> tuple[float, float, float, float] | None:
+        if self.kind == _KIND_BBOX and self.bbox is not None:
+            return self.bbox.west, self.bbox.south, self.bbox.east, self.bbox.north
+        if self.kind == _KIND_AROUND_POINT and self.center is not None and self.radius_m is not None:
+            return circle_bounds(self.center.lat, self.center.lon, self.radius_m)
+        return None
+
 @dataclass(frozen=True)
 class OsmQueryRequest:
     """组装后的 Overpass 请求。"""
@@ -266,7 +291,8 @@ class OverpassProvider:
         retry_attempts: int = _RETRY_ATTEMPTS,
         retry_delays_sec: tuple[float, ...] = _RETRY_DELAYS_SEC,
         sleep: Callable[[float], None] | None = None,
-        total_timeout_sec: float = 60.0,
+        total_timeout_sec: float = OSM_CALL_BUDGET_SECONDS,
+        call_control: CallControl | None = None,
     ) -> None:
         if not endpoints:
             raise EngineUnavailableError("没有可用的 Overpass 端点", "invalid_provider")
@@ -275,30 +301,49 @@ class OverpassProvider:
         self._timeout_sec = timeout_sec
         self._retry_attempts = max(1, retry_attempts)
         self._retry_delays_sec = retry_delays_sec
-        self._sleep = sleep or time.sleep
-        self._total_timeout_sec = max(1.0, min(total_timeout_sec, 60.0))
+        self._total_timeout_sec = max(1.0, min(total_timeout_sec, OSM_CALL_BUDGET_SECONDS))
+        self._control = call_control
+        self._sleep = sleep or (call_control.cancelled.wait if call_control else time.sleep)
+
+    def _remaining(self, deadline: float, *, message: str = "Overpass 已达到累计等待预算") -> float:
+        if self._control and (stopped := self._control.stop_reason()):
+            raise EngineUnavailableError(*stopped)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EngineUnavailableError(message, "timeout")
+        return remaining
 
     def query(self, request: OsmQueryRequest) -> dict[str, Any]:
         """依次询问端点。全部因 5xx、429、超时或网络失败而失败时，隔开后再整轮重试。"""
 
-        last_error: EngineUnavailableError | None = None
+        control = self._control or current_call.get() or CallControl()
         deadline = time.monotonic() + self._total_timeout_sec
-        for attempt in range(self._retry_attempts):
-            if time.monotonic() >= deadline:
-                raise EngineUnavailableError('Overpass 已达到累计60秒等待预算；请更换数据源或稍后重试', 'timeout')
+        if control.deadline is not None:
+            deadline = min(deadline, control.deadline)
+        try:
+            return self._query_with_retries(request, deadline=deadline, control=control)
+        except EngineUnavailableError as exc:
+            exc.diagnostics = {"provider": self.name, "stage": "query", **control.transport_diagnostics()}
+            raise
+
+    def _query_with_retries(
+        self, request: OsmQueryRequest, *, deadline: float, control: CallControl,
+    ) -> dict[str, Any]:
+        query_index = control.begin_overpass_query()
+        retry = 0
+        while True:
             try:
-                return self._query_once(request, deadline=deadline)
+                result = self._query_once(request, deadline=deadline, control=control,
+                                          query_index=query_index, mirror_round=retry + 1)
+                self._remaining(deadline)
+                return result
             except EngineUnavailableError as exc:
-                if exc.error_code not in _FAILOVER_ERROR_CODES or attempt + 1 >= self._retry_attempts:
+                remaining = self._remaining(deadline)
+                delay = self._retry_delay(retry)
+                retry += 1
+                if exc.error_code not in _FAILOVER_ERROR_CODES or retry >= self._retry_attempts or delay >= remaining:
                     raise
-                last_error = exc
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise EngineUnavailableError('Overpass 已达到累计60秒等待预算；公共服务可能拥堵', 'timeout') from exc
-                self._sleep(min(self._retry_delay(attempt), remaining))
-        if last_error is not None:
-            raise last_error
-        raise EngineUnavailableError("Overpass 没有返回结果", "provider_error")
+                self._sleep(delay)
 
     def _retry_delay(self, attempt: int) -> float:
         if not self._retry_delays_sec:
@@ -306,10 +351,10 @@ class OverpassProvider:
         index = min(attempt, len(self._retry_delays_sec) - 1)
         return self._retry_delays_sec[index]
 
-    def _query_once(self, request: OsmQueryRequest, *, deadline: float | None = None) -> dict[str, Any]:
+    def _query_once(self, request: OsmQueryRequest, *, deadline: float, control: CallControl,
+                    query_index: int, mirror_round: int) -> dict[str, Any]:
         """问完当前端点列表。前一台 5xx、429、超时或网络失败时再问下一台。"""
 
-        body = urllib.parse.urlencode({"data": request.ql}).encode("utf-8")
         http_timeout = max(self._timeout_sec, request.timeout_sec) + _HTTP_TIMEOUT_PAD_SEC
         headers = {
             "Accept": "application/json",
@@ -318,37 +363,50 @@ class OverpassProvider:
         }
         failures: list[str] = []
         last_code = "provider_error"
-        for endpoint in self._endpoints:
-            remaining = deadline - time.monotonic() if deadline is not None else http_timeout
-            if remaining <= 0:
-                raise EngineUnavailableError('Overpass 已达到累计等待预算', 'timeout')
+        endpoint_count = len(self._endpoints)
+        for index, endpoint in enumerate(self._endpoints):
+            remaining = self._remaining(deadline)
+            attempt_timeout = min(http_timeout, remaining)
+            attempt_deadline = deadline
+            regional = endpoint_count > 1 and endpoint in DRESEL_ENDPOINTS.values()
+            if endpoint_count > 1:
+                attempt_timeout = min(attempt_timeout, _PUBLIC_MIRROR_TIMEOUT_SEC, remaining / (endpoint_count - index))
+                attempt_deadline = min(deadline, time.monotonic() + attempt_timeout)
+            server_limit = max(1, int(attempt_timeout if endpoint_count > 1 else remaining))
+            ql = _TIMEOUT_RE.sub(
+                lambda match: f"[timeout:{min(int(match.group(1)), server_limit)}]",
+                request.ql, count=1,
+            )
+            body = urllib.parse.urlencode({"data": ql}).encode("utf-8")
+            host = _endpoint_host(endpoint)
+            control.start_transport_attempt(host, query_index, mirror_round)
             try:
                 raw = _http_post_json(
                     endpoint,
                     body=body,
                     headers=headers,
-                    timeout_sec=min(http_timeout, remaining),
+                    timeout_sec=attempt_timeout,
                     error_prefix="Overpass",
+                    check_budget=lambda: self._remaining(attempt_deadline, message="Overpass 镜像请求超时"),
                 )
+                self._remaining(attempt_deadline, message="Overpass 镜像请求超时")
+                if not isinstance(raw, dict):
+                    raise EngineUnavailableError("Overpass 回执不是 JSON 对象")
+                remark = raw.get("remark")
+                if isinstance(remark, str) and "error" in remark.lower():
+                    code = "engine_unavailable" if raw.get("elements") else "provider_error"
+                    raise EngineUnavailableError(f"Overpass 失败: {remark[:160]}", code)
+                if regional and raw.get("elements") == []:
+                    raise EngineUnavailableError("Overpass 区域实例返回空结果", "provider_error")
             except EngineUnavailableError as exc:
-                if exc.error_code not in _FAILOVER_ERROR_CODES or endpoint == self._endpoints[-1]:
-                    if failures and exc.error_code in _FAILOVER_ERROR_CODES:
-                        failures.append(f"{_endpoint_host(endpoint)}: {exc}")
-                        break
-                    raise
-                failures.append(f"{_endpoint_host(endpoint)}: {exc}")
+                control.finish_transport_attempt(exc.error_code, exc.http_status)
                 last_code = exc.error_code
-                continue
-            if not isinstance(raw, dict):
-                raise EngineUnavailableError("Overpass 回执不是 JSON 对象")
-            remark = raw.get("remark")
-            elements = raw.get("elements")
-            if isinstance(remark, str) and "error" in remark.lower() and not elements:
-                failures.append(f"{_endpoint_host(endpoint)}: {remark[:160]}")
-                continue
-            if isinstance(remark, str) and "error" in remark.lower():
-                raise EngineUnavailableError(f"Overpass 失败: {remark[:200]}")
-            return raw
+                if not regional and (exc.error_code not in _FAILOVER_ERROR_CODES or endpoint_count == 1):
+                    raise
+                failures.append(f"{host}: {exc}")
+            else:
+                control.finish_transport_attempt()
+                return raw
         detail = "; ".join(failures)[:500]
         raise EngineUnavailableError(
             f"Overpass 已询问的服务器都没有返回结果: {detail}",
@@ -368,7 +426,7 @@ def execute_query(
         original = dict(inputs)
         inputs = declared_inputs(inputs, *_QUERY_INPUT_FIELDS)
         parsed = _parse_query_inputs(inputs, ctx, original=original)
-        provider = _resolve_provider(ctx)
+        provider = _resolve_provider(ctx, scope=parsed["scope"])
         parsed = _bind_named_area(parsed, provider, ctx)
         payload = provider.query(
             OsmQueryRequest(
@@ -385,7 +443,22 @@ def execute_query(
     except OsmQueryInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics=exc.diagnostics)
+
+
+def is_road_query(inputs: dict[str, Any]) -> bool:
+    """Recognize the road filters accepted by this operation."""
+
+    ql = _optional_str(inputs.get("overpass_ql"))
+    if ql:
+        return bool(_ROAD_FILTER_RE.search(ql))
+    try:
+        if "highway" in _parse_tags(inputs.get("tags")):
+            return True
+        features = _parse_string_list(inputs.get("feature_types"), field="feature_types")
+        return any("highway" in _map_feature_type(feature) for feature in features)
+    except OsmQueryInputError:
+        return False
 
 def execute_count(
     *,
@@ -403,7 +476,7 @@ def execute_count(
         if source is not None:
             return _ok_local_count(source, group_by=group_by)
         parsed = _parse_count_inputs(inputs, ctx)
-        provider = _resolve_provider(ctx)
+        provider = _resolve_provider(ctx, scope=parsed["scope"])
         parsed = _bind_named_area(parsed, provider, ctx)
         payload = provider.query(
             OsmQueryRequest(
@@ -421,7 +494,7 @@ def execute_count(
     except OsmQueryInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics=exc.diagnostics)
 
 def _parse_query_inputs(
     inputs: dict[str, Any],
@@ -771,11 +844,13 @@ def _choose_admin_area(areas: list[dict[str, Any]], query: str) -> dict[str, Any
 def _admin_scope_from_geocode(query: str, ctx: RuntimeContext | None) -> QueryScope:
     from tool.geocode.geocode import execute as execute_geocode
 
+    _check_call_control()
     observation = execute_geocode(
         purpose="解析 OSM 行政区",
         inputs={"query": query, "top_k": 1},
         ctx=ctx,
     )
+    _check_call_control()
     if not observation.ok:
         code = observation.error_code or "engine_unavailable"
         message = observation.error or "内部 geocode 失败"
@@ -1282,11 +1357,11 @@ def _group_elements(elements: list[dict[str, Any]], group_by: tuple[str, ...]) -
 def _parse_group_by(raw: Any) -> tuple[str, ...]:
     return _parse_string_list(raw, field="group_by")
 
-def _parse_tags(raw: Any) -> dict[str, str]:
+def _parse_tags(raw: Any, *, field: str = "tags") -> dict[str, str]:
     if raw is None or raw == "":
         return {}
     if not isinstance(raw, dict):
-        raise OsmQueryInputError("tags 必须是对象", "invalid_input")
+        raise OsmQueryInputError(f'{field} 必须是对象，例如 {{"highway":"*"}}', "invalid_input")
     tags: dict[str, str] = {}
     for key, value in raw.items():
         name = str(key).strip()
@@ -1300,7 +1375,10 @@ def _parse_tags(raw: Any) -> dict[str, str]:
             continue
         text = _stringify_tag(value)
         if text is None:
-            raise OsmQueryInputError("tags 取值必须是字符串或标量", "invalid_input")
+            raise OsmQueryInputError(
+                f"{field}[{name[:80]!r}] 必须是单个字符串、数值、布尔值或 null。用 \"*\" 匹配任意值。",
+                "invalid_input",
+            )
         tags[name] = text
     return tags
 
@@ -1577,7 +1655,7 @@ def _structured_unused(inputs: dict[str, Any]) -> dict[str, Any]:
             unused[key] = inputs[key]
     return unused
 
-def _resolve_provider(ctx: RuntimeContext | None) -> OsmQueryProvider:
+def _resolve_provider(ctx: RuntimeContext | None, *, scope: QueryScope | None = None) -> OsmQueryProvider:
     extras = ctx.extras if ctx is not None else {}
     injected = extras.get("osm_query_provider")
     if injected is not None:
@@ -1588,19 +1666,29 @@ def _resolve_provider(ctx: RuntimeContext | None) -> OsmQueryProvider:
     if not _allow_real_api():
         raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实 OSM 查询 API")
     return OverpassProvider(
-        endpoints=_overpass_endpoints(),
+        endpoints=_overpass_endpoints(scope),
         user_agent=_env_value("OSM_QUERY_OVERPASS_USER_AGENT", _DEFAULT_UA),
         timeout_sec=_env_timeout("OSM_QUERY_TIMEOUT_SEC"),
+        call_control=current_call.get() or CallControl(
+            deadline=time.monotonic() + OSM_CALL_BUDGET_SECONDS, timeout_message=OSM_TIMEOUT_MESSAGE,
+        ),
     )
 
 
-def _overpass_endpoints() -> tuple[str, ...]:
-    """环境变量指定一台时只用该台；未指定时按公共镜像顺序询问。"""
+def _overpass_endpoints(scope: QueryScope | None = None) -> tuple[str, ...]:
+    """Prefer the configured endpoint or a covering regional public mirror."""
 
     configured = os.environ.get("OSM_QUERY_OVERPASS_ENDPOINT", "").strip()
     if configured:
         return (_validated_overpass_endpoint(configured),)
-    return tuple(_validated_overpass_endpoint(item) for item in _DEFAULT_ENDPOINTS)
+    endpoints = _DEFAULT_ENDPOINTS
+    regional_enabled = os.environ.get("OSM_QUERY_OVERPASS_DRESEL", "").strip().lower() in {"1", "true", "yes", "on"}
+    bounds = scope.routing_bounds() if regional_enabled and scope is not None else None
+    if bounds is not None:
+        regional = dresel_endpoint_for_bbox(*bounds)
+        if regional:
+            endpoints = (regional, *endpoints)
+    return tuple(_validated_overpass_endpoint(item) for item in endpoints)
 
 
 def _endpoint_host(endpoint: str) -> str:
@@ -1660,32 +1748,43 @@ def _http_post_json(
     headers: dict[str, str],
     timeout_sec: float,
     error_prefix: str,
+    check_budget: Callable[[], float],
 ) -> Any:
     request = urllib.request.Request(url, data=body, method="POST")
     for key, value in headers.items():
         request.add_header(key, value)
     try:
         with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            raw = json.loads(response.read().decode("utf-8"))
+            # read1 returns after one buffered socket read. Check between chunks
+            # so a continuously trickling response cannot reset the whole budget.
+            chunks = bytearray()
+            expected = getattr(response, "length", None)
+            while True:
+                check_budget()
+                chunk = response.read1(64 * 1024)
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+            if isinstance(expected, int) and len(chunks) < expected:
+                raise http.client.IncompleteRead(b"", expected - len(chunks))
+            raw = json.loads(chunks)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        # Status is sufficient for failover. An error body can itself stall.
+        exc.close()
         error_code = {
             401: "authentication_failed",
             403: "permission_denied",
             429: "rate_limited",
         }.get(exc.code, "provider_error" if exc.code >= 500 else "engine_unavailable")
         raise EngineUnavailableError(
-            f"{error_prefix} HTTP {exc.code}: {detail[:200]}",
+            f"{error_prefix} HTTP {exc.code}",
             error_code,
+            http_status=exc.code,
         ) from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(
-            f"{error_prefix} 网络失败: {exc.reason}",
-            "network_error",
-        ) from exc
-    except TimeoutError as exc:
-        raise EngineUnavailableError(f"{error_prefix} 超时: {exc}", "timeout") from exc
-    except (json.JSONDecodeError, OSError) as exc:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        code, description = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}: {description}", code) from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}", "provider_error") from exc
     return raw
 
@@ -1759,5 +1858,5 @@ def _strip_forbidden(value: Any) -> Any:
         return [_strip_forbidden(item) for item in value]
     return value
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, *, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)

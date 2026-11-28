@@ -7,7 +7,7 @@
   "canonical_tool": {
     "canonical": {
       "name": "reverse_image_search",
-      "description": "提交整图或裁剪图进行相似图片检索。只使用 SerpAPI Google Lens，不选择其他搜图引擎。",
+      "description": "提交整图或裁剪图进行相似图片检索。检索后端由部署配置选择。",
       "executor": "reverse_image_search_engine",
       "usage": "仅在需要访问该真实执行器并获得新证据时调用；先选择 operation，再按其 input_schema 填 inputs。缺少执行级参数时按 acquisition_hint 获取，不得编造坐标、文件、会话或前置结果。",
       "operations": [
@@ -16,7 +16,7 @@
           "description": "提交图片并返回相似图片或来源页面",
           "aliases": [],
           "input_schema": {
-            "description": "提交完整图片到 SerpAPI Google Lens。不选择其他搜图引擎。",
+            "description": "提交完整图片进行相似图搜索。",
             "fields": [
               {
                 "name": "image",
@@ -74,7 +74,7 @@
           "description": "提交指定裁剪区域进行局部反向搜索",
           "aliases": [],
           "input_schema": {
-            "description": "提交指定裁剪区域到 SerpAPI Google Lens。不选择其他搜图引擎。",
+            "description": "提交指定裁剪区域进行相似图搜索。",
             "fields": [
               {
                 "name": "image",
@@ -321,10 +321,18 @@
       {
         "name": "SerpAPI Google Lens",
         "kind": "third_party_api",
-        "role": "第三方 Lens 结果接口",
+        "role": "默认反向搜图的第三方 Lens 结果接口",
         "official_url": "https://serpapi.com/google-lens-api",
-        "authentication": "SerpAPI Key",
-        "license_note": "不是 Google 官方 Lens API；反向搜图只使用这一路，不提供 Vision 或百度识图。"
+        "authentication": "SERPAPI_API_KEY",
+        "license_note": "提交前确认图片具备外部检索授权。"
+      },
+      {
+        "name": "百度千帆相似图搜索",
+        "kind": "external_api",
+        "role": "设置 baidu_qianfan 时使用的官方相似图检索接口",
+        "official_url": "https://cloud.baidu.com/doc/qianfan-api/s/dmwbl4qzz",
+        "authentication": "BAIDU_IMAGE_SEARCH_API_KEY",
+        "license_note": "提交前确认图片具备外部检索授权。"
       }
     ],
     "execution_flow": [
@@ -338,7 +346,7 @@
       "敏感或无授权图片不上传第三方",
       "登录/验证码/付费墙不得绕过"
     ],
-    "mcp_strategy": "自建 provider adapter；密钥只在服务端环境变量中，不进入 Tool inputs。"
+    "mcp_strategy": "部署通过 REVERSE_IMAGE_SEARCH_PROVIDER 选择后端并注入 API Key，Agent 继续使用现有输入合同。"
   },
   "recommended_executor_contract": {
     "required_result_fields": [

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlparse
+
+import pytest
 
 from tool import execute
 from tool._crs import format_gcj02_lonlat, gcj02_to_wgs84
@@ -467,6 +471,40 @@ def test_allow_real_api_true_missing_key_is_unavailable(monkeypatch: Any) -> Non
     assert observation.error_code == "engine_unavailable"
     assert observation.error is not None
     assert "AMAP" in observation.error
+    assert observation.diagnostics == {"provider": "amap", "stage": "configuration", "retry_count": 0}
+
+
+@pytest.mark.parametrize(("status", "payload", "expected_code"), [
+    (200, {"status": "0", "info": "UNKNOWN_ERROR", "infocode": "20003"}, "20003"),
+    (503, {"status": "0", "info": "UNKNOWN_ERROR", "infocode": 20003}, "20003"),
+    (403, {"status": "0", "info": "private-request-data", "infocode": "private-request-data"}, None),
+    (502, b"<html>private-request-data</html>", None),
+])
+def test_amap_provider_failure_keeps_only_safe_diagnostics(monkeypatch, status, payload, expected_code):
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("AMAP_WEB_KEY", "fake-test-key")
+    calls = []
+
+    def urlopen(request, timeout):
+        calls.append(request)
+        body = io.BytesIO(payload if isinstance(payload, bytes) else json.dumps(payload).encode())
+        if status >= 400:
+            raise HTTPError(request.full_url, status, "private-request-data", {}, body)
+        body.status = status
+        return body
+
+    monkeypatch.setattr(search_mod.urllib.request, "urlopen", urlopen)
+    # A provider-specific detail read exposes the original upstream diagnostics.
+    obs = execute("poi_search", "browse", purpose="diagnostics",
+                  inputs={"provider": "amap", "filters": {"poi_id": "B000A83M61"}})
+    assert not obs.ok and len(calls) == 1
+    diagnostics = {"provider": "amap", "stage": "poi_search", "http_status": status, "retry_count": 0}
+    if expected_code:
+        diagnostics["provider_code"] = expected_code
+        assert "UNKNOWN_ERROR" in obs.error
+    assert obs.diagnostics == diagnostics
+    assert obs.error_code == ("provider_error" if status == 200 else "engine_unavailable")
+    assert all(value not in str(obs) for value in ("private-request-data", "fake-test-key", "<html>"))
 
 
 def test_amap_engine_sends_key_and_strips_empty_lists(monkeypatch: Any) -> None:

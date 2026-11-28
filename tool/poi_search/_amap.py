@@ -1,16 +1,19 @@
-"""poi_search 共享执行器：高德 Web 服务 POI REST，返回地点名、地址与 GCJ-02 坐标。"""
+"""POI 公共执行器和高德适配器，候选统一返回 WGS84 坐标。"""
 
 from __future__ import annotations
 
 import json
 import math
+from http.client import HTTPException, IncompleteRead
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from tool._call_control import begin_overpass_poi_search, current_call
 from tool._crs import (
     CRS_WGS84,
     is_gcj02,
@@ -21,6 +24,8 @@ from tool._crs import (
 )
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
 
 _DEFAULT_TOP_K = 10
@@ -32,6 +37,8 @@ _DEFAULT_AROUND_RADIUS_M = 3000
 _AROUND_RADIUS_MIN = 0
 _AROUND_RADIUS_MAX = 50_000
 _PROVIDER_AMAP = "amap"
+_PROVIDER_OVERPASS = "overpass"
+_PROVIDERS = frozenset({_PROVIDER_AMAP, _PROVIDER_OVERPASS})
 _CRS_GCJ02 = "gcj02"
 _MODE_TEXT = "text"
 _MODE_AROUND = "around"
@@ -55,8 +62,6 @@ _FORBIDDEN_KEYS = frozenset(
     }
 )
 _ASSUMPTIONS = [
-    "当前仅接入高德国内 POI，未覆盖 OSM 或其他地图源",
-    "坐标为高德 GCJ-02，已近似转换为 WGS84",
     "检索命中不授予再分发或训练使用权",
     "本步只返回地点列表，未打开街景或地图会话",
 ]
@@ -71,9 +76,20 @@ class SearchInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实 POI 服务未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(
+        self, message: str, error_code: str = "engine_unavailable", *,
+        provider: str | None = None, stage: str = "poi_search",
+        http_status: int | None = None, provider_code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics: dict[str, Any] = {}
+        if provider is not None:
+            self.diagnostics.update(provider=provider, stage=stage, retry_count=0)
+        if http_status is not None:
+            self.diagnostics["http_status"] = http_status
+        if provider_code is not None:
+            self.diagnostics["provider_code"] = provider_code
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -97,7 +113,7 @@ class ParsedArea:
 
     text: str | None = None
     center: GeoPoint | None = None
-    radius_m: int | None = None
+    radius_m: float | None = None
     bbox: BBox | None = None
     polygon: tuple[tuple[float, float], ...] | None = None
     unsupported: Any = None
@@ -113,9 +129,15 @@ class PoiSearchRequest:
     types: str | None = None
     city: str | None = None
     location: str | None = None
-    radius_m: int | None = None
+    radius_m: float | None = None
     polygon: str | None = None
     poi_ids: str | None = None
+    center: GeoPoint | None = None
+    bbox: BBox | None = None
+    language: str | None = None
+    country_code: str | None = None
+    scope_polygon: tuple[tuple[float, float], ...] | None = None
+    allow_amap_retry: bool = False
 
 @runtime_checkable
 class PoiSearchProvider(Protocol):
@@ -146,11 +168,12 @@ class AmapPoiSearchProvider:
             return self._get(request, page=1, offset=min(_AMAP_PAGE_SIZE, max(1, request.top_k)))
 
         collected: list[dict[str, Any]] = []
+        deadline = time.monotonic() + self._timeout_sec if request.allow_amap_retry else None
         page = 1
         remaining = request.top_k
         while remaining > 0 and page <= _AMAP_MAX_PAGES:
             offset = min(_AMAP_PAGE_SIZE, remaining)
-            payload = self._get(request, page=page, offset=offset)
+            payload = self._get(request, page=page, offset=offset, deadline=deadline)
             pois = payload.get("pois")
             if not isinstance(pois, list) or not pois:
                 break
@@ -163,7 +186,8 @@ class AmapPoiSearchProvider:
             page += 1
         return {"pois": collected[: request.top_k], "count": str(len(collected))}
 
-    def _get(self, request: PoiSearchRequest, *, page: int, offset: int) -> dict[str, Any]:
+    def _get(self, request: PoiSearchRequest, *, page: int, offset: int,
+             deadline: float | None = None) -> dict[str, Any]:
         params: dict[str, str] = {
             "key": self._api_key,
             "output": "json",
@@ -198,19 +222,76 @@ class AmapPoiSearchProvider:
             raise EngineUnavailableError(f"未知检索模式: {request.mode}")
 
         url = _append_query(f"{self._endpoint}/{request.mode}", urllib.parse.urlencode(params))
-        raw = _http_json(
-            url,
-            headers={"Accept": "application/json"},
-            timeout_sec=self._timeout_sec,
-            error_prefix="高德 POI",
-        )
-        if not isinstance(raw, dict):
-            raise EngineUnavailableError("高德 POI 回执不是 JSON 对象")
-        status = raw.get("status")
-        if str(status) != "1":
-            info = raw.get("info") or raw.get("infocode") or "unknown"
-            raise EngineUnavailableError(f"高德 POI 失败: {info}")
-        return raw
+        return self._read_page(url, deadline)
+
+    def _read_page(self, url: str, deadline: float | None) -> dict[str, Any]:
+        def fetch(timeout: float, attempt_info: dict[str, Any] | None = None) -> dict[str, Any]:
+            raw, http_status = _http_json(
+                url, headers={"Accept": "application/json"}, timeout_sec=timeout,
+                provider=self.name, attempt_info=attempt_info,
+            )
+            if str(raw.get("status")) != "1":
+                raise _provider_failure(self.name, raw, http_status)
+            return raw
+
+        if deadline is None:
+            return fetch(self._timeout_sec)
+
+        control = current_call.get()
+        if control is not None and control.deadline is not None:
+            deadline = min(deadline, control.deadline)
+        previous_error = None
+        for attempt in (1, 2):
+            if control is not None and control.cancelled.is_set():
+                raise EngineUnavailableError("工具调用已取消", "cancelled", provider=self.name)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise EngineUnavailableError("高德 POI 查询已达到时间上限", "timeout", provider=self.name)
+            info = {"previous_error": previous_error}
+            try:
+                # Leave time for a new connection after the first failure.
+                return fetch(remaining / 2 if attempt == 1 else remaining, info)
+            except EngineUnavailableError as exc:
+                if not info.get("sent"):
+                    raise
+                if previous_error is not None:
+                    exc.diagnostics.update(retry_count=1, attempts=[previous_error])
+                if not self._retryable_page_error(exc, info):
+                    raise
+                if attempt == 2:
+                    # Authorize failover only after two actual, transient failures.
+                    exc.diagnostics["amap_attempt_count"] = 2
+                    raise
+                previous_error = {"provider": self.name, "endpoint_host": urllib.parse.urlsplit(url).hostname,
+                                  "error_code": exc.error_code, "retry_count": 0}
+                if exc.error_code in {"provider_error", "engine_unavailable"} and "http_status" in exc.diagnostics:
+                    previous_error["stage"] = "response"
+                elif info.get("transport_stage"):
+                    previous_error["transport_stage"] = info["transport_stage"]
+                for key in ("http_status", "provider_code"):
+                    if key in exc.diagnostics:
+                        previous_error[key] = exc.diagnostics[key]
+                delay = min(0.25, max(0, deadline - time.monotonic()) / 4)
+                if control is None:
+                    time.sleep(delay)
+                else:
+                    control.cancelled.wait(delay)
+        raise AssertionError("missing AMap page result")
+
+    @staticmethod
+    def _retryable_page_error(exc: EngineUnavailableError, info: dict[str, Any]) -> bool:
+        if exc.error_code in {"dns_resolution_failed", "connection_refused", "remote_disconnected",
+                              "tls_eof", "timeout"}:
+            return True
+        status = exc.diagnostics.get("http_status")
+        if status is not None and 400 <= status < 500 and status != 408:
+            return False
+        code = exc.diagnostics.get("provider_code")
+        if code is not None:
+            return code in {"10016", "20003"}  # SERVER_IS_BUSY, UNKNOWN_ERROR
+        if info.get("amap_info"):
+            return info["amap_info"] in {"SERVER_IS_BUSY", "UNKNOWN_ERROR"}
+        return status in {408, 500, 502, 503, 504}
 
 def execute_poi_search(
     *,
@@ -239,6 +320,8 @@ def _run(
     inputs: dict[str, Any],
     ctx: RuntimeContext | None,
 ) -> Observation:
+    control = current_call.get()
+    fallback_error = None
     try:
         if operation == "browse":
             inputs = declared_inputs(
@@ -249,6 +332,8 @@ def _run(
                 "query",
                 "categories",
                 "filters",
+                "provider",
+                "country_code",
                 "radius_m",
                 "top_k",
             )
@@ -263,33 +348,52 @@ def _run(
                 "filters",
                 "radius_m",
                 "language",
+                "provider",
+                "country_code",
                 "top_k",
             )
         query = _parse_query(inputs.get("query"))
-        area = _parse_area(_resolve_area(inputs.get("area"), ctx))
+        area = _input_area(inputs, ctx)
+        country_code = _country_code(inputs.get("country_code"))
+        provider_hint = inputs.get("provider", "auto")
+        provider_hint = provider_hint.strip().lower() if isinstance(provider_hint, str) else ""
+        if provider_hint != "auto" and provider_hint not in _PROVIDERS:
+            raise SearchInputError("provider 必须为 auto、amap 或 overpass", "invalid_provider")
         requested_top_k = _parse_top_k(inputs.get("top_k"))
         previous = _previous_results(ctx)
         if operation == "browse":
-            categories = ""
-            radius_m = None
             filters = _parse_filters(inputs.get("filters"))
             detail_ids = _detail_ids(filters, previous)
         else:
-            categories = _parse_categories(inputs.get("categories"))
-            radius_m, radius_error = _parse_radius_m(inputs.get("radius_m"))
-            if radius_error is not None:
-                raise radius_error
             filters = {}
             detail_ids: list[str] = []
-
         # 显式展开详情优先于本地翻页，避免带着上一页列表却无法看单点。
         if operation == "browse" and detail_ids:
-            provider = _resolve_provider(ctx)
+            if any(row.get("source") == "google" and row.get("provider_id") in detail_ids for row in previous):
+                raise SearchInputError("该历史候选的来源已移除，请按名称或坐标重新搜索", "invalid_filters")
+            if provider_hint == "auto":
+                sources = {
+                    row["source"] for row in previous
+                    if row.get("provider_id") in detail_ids
+                    and isinstance(row.get("source"), str) and row["source"] in _PROVIDERS
+                }
+                if len(sources) > 1:
+                    raise SearchInputError("展开详情时请分别指定各来源的 poi_id", "invalid_filters")
+                provider_hint = next(iter(sources), "auto")
+                if provider_hint == "auto":
+                    from tool.poi_search._osm import is_overpass_poi_id
+
+                    if all(is_overpass_poi_id(poi_id) for poi_id in detail_ids):
+                        provider_hint = _PROVIDER_OVERPASS
+            provider = _resolve_provider(ctx, _select_provider(provider_hint, country_code, area))
             top_k = _capped_top_k(requested_top_k, provider)
+            detail_ids = detail_ids[:min(20, top_k)]
             request = PoiSearchRequest(
                 mode=_MODE_DETAIL,
                 top_k=top_k,
-                poi_ids="|".join(detail_ids[:20]),
+                poi_ids="|".join(detail_ids),
+                center=area.center,
+                bbox=area.bbox,
             )
             payload = provider.search(request)
             hits = _normalize_results(payload, provider_name=_provider_name(provider))
@@ -299,12 +403,12 @@ def _run(
                 provider_name=_provider_name(provider),
                 mode=_MODE_DETAIL,
                 query=query,
-                categories=categories,
+                categories="",
                 area=area,
                 radius_m=None,
                 top_k=top_k,
-                extra_applied={"poi_ids": list(detail_ids[:20])},
-                unsupported=_unsupported(area, radius_m, has_coords=True),
+                extra_applied={"poi_ids": detail_ids},
+                unsupported=_unsupported(area, None, has_coords=True),
             )
 
         # 已有候选时只做本地分页/筛选，不模拟拖动地图，也不重新打搜索。
@@ -319,18 +423,18 @@ def _run(
                 provider_name="previous_results",
                 mode=_MODE_LOCAL,
                 query=query,
-                categories=categories,
+                categories="",
                 area=area,
-                radius_m=radius_m,
+                radius_m=None,
                 top_k=requested_top_k,
                 extra_applied=extra,
-                unsupported=_unsupported(
-                    area,
-                    radius_m,
-                    has_coords=_has_coords(area),
-                ),
+                unsupported=_unsupported(area, None, has_coords=_has_coords(area)),
             )
 
+        categories = _parse_categories(inputs.get("categories"))
+        radius_m, radius_error = _parse_radius_m(inputs.get("radius_m"))
+        if radius_error is not None:
+            raise radius_error
         if operation == "poi_search":
             if not query and not categories and area.text is None and not _has_coords(area):
                 if area.unsupported is not None:
@@ -342,29 +446,63 @@ def _run(
                     raise SearchInputError("area 无法解析", "invalid_area")
                 raise SearchInputError("缺少必填输入 area", "missing_input")
 
-        mode, request_fields, used_radius = _route_search(area, query, categories, radius_m)
-        provider = _resolve_provider(ctx)
-        top_k = _capped_top_k(requested_top_k, provider)
-        request = PoiSearchRequest(mode=mode, top_k=top_k, **request_fields)
-        payload = provider.search(request)
-        hits = _normalize_results(payload, provider_name=_provider_name(provider))
-        return _ok(
+        selected = _select_provider(provider_hint, country_code, area)
+        if operation == "poi_search" and control and control.poi_fallback_error:
+            fallback_error = control.poi_fallback_error
+            selected = _PROVIDER_OVERPASS
+        while True:
+            provider = _resolve_provider(ctx, selected, require_selected=bool(fallback_error))
+            top_k = _capped_top_k(requested_top_k, provider)
+            provider_name = _provider_name(provider)
+            if selected == _PROVIDER_OVERPASS:
+                from tool.poi_search._osm import overpass_request
+
+                request = overpass_request(area, query, categories, radius_m, top_k, country_code, inputs.get("language"))
+                if operation == "poi_search" and provider_name == _PROVIDER_OVERPASS:
+                    begin_overpass_poi_search()
+            else:
+                mode, fields, _ = _route_search(area, query, categories, radius_m)
+                request = PoiSearchRequest(mode=mode, top_k=top_k, allow_amap_retry=operation == "poi_search", **fields)
+            try:
+                payload = provider.search(request)
+                break
+            except EngineUnavailableError as exc:
+                if (operation != "poi_search" or selected != _PROVIDER_AMAP or provider_name != _PROVIDER_AMAP
+                        or exc.diagnostics.get("amap_attempt_count") != 2):
+                    raise
+                if control and (stop := control.stop_reason()):
+                    raise EngineUnavailableError(*stop, provider=provider_name) from exc
+                fallback_error = exc.error_code
+                if control:
+                    control.poi_fallback_error = fallback_error
+                selected = _PROVIDER_OVERPASS
+        hits = _normalize_results(payload, provider_name=provider_name)
+        applied = _request_applied(request)
+        if provider_name == _PROVIDER_OVERPASS and isinstance(payload.get("applied"), dict):
+            applied.update(payload["applied"])
+        observation = _ok(
             operation,
             hits[:top_k],
-            provider_name=_provider_name(provider),
-            mode=mode,
+            provider_name=provider_name,
+            mode=request.mode,
             query=query,
             categories=categories,
             area=area,
-            radius_m=used_radius,
+            radius_m=request.radius_m,
             top_k=top_k,
-            extra_applied=_request_applied(request),
-            unsupported=_unsupported(area, radius_m, has_coords=used_radius is not None),
+            extra_applied=applied,
+            unsupported=_unsupported(area, radius_m, has_coords=request.radius_m is not None or "radius_m" in applied),
         )
     except SearchInputError as exc:
-        return _fail(str(exc), exc.error_code)
+        observation = _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        observation = Observation(ok=False, error=str(exc), error_code=exc.error_code, diagnostics=exc.diagnostics)
+    if fallback_error:
+        transition = {"fallback_from": _PROVIDER_AMAP, "amap_attempt_count": 2, "fallback_error_code": fallback_error}
+        observation.diagnostics = {"provider": _PROVIDER_OVERPASS, **(observation.diagnostics or {}), **transition}
+        if observation.ok:
+            observation.result["applied"].update(transition)
+    return observation
 
 def _ok(
     operation: str,
@@ -375,7 +513,7 @@ def _ok(
     query: str,
     categories: str,
     area: ParsedArea,
-    radius_m: int | None,
+    radius_m: float | None,
     top_k: int,
     extra_applied: dict[str, Any],
     unsupported: dict[str, Any],
@@ -402,12 +540,24 @@ def _ok(
     applied.update(extra_applied)
     if unsupported:
         applied["unsupported"] = unsupported
+    assumptions = list(_ASSUMPTIONS)
+    has_osm_results = provider_name == _PROVIDER_OVERPASS or any(row.get("source") == _PROVIDER_OVERPASS for row in numbered)
+    if has_osm_results:
+        assumptions[0] = "OpenStreetMap 数据遵循 ODbL 1.0，覆盖取决于当地已收录的要素"
+    if mode != _MODE_LOCAL:
+        coord_note = (
+            "OpenStreetMap 返回 WGS84 坐标" if provider_name == _PROVIDER_OVERPASS
+            else "高德 GCJ-02 坐标已近似转换为 WGS84"
+        )
+        assumptions.insert(0, coord_note)
     result: dict[str, Any] = {
         "operation": operation,
         "results": numbered,
         "applied": applied,
-        "assumptions": list(_ASSUMPTIONS),
+        "assumptions": assumptions,
     }
+    if has_osm_results:
+        result["attribution"] = "© OpenStreetMap contributors"
     return Observation(ok=True, result=_strip_forbidden(result))
 
 def _request_applied(request: PoiSearchRequest) -> dict[str, Any]:
@@ -418,11 +568,13 @@ def _request_applied(request: PoiSearchRequest) -> dict[str, Any]:
         applied["location"] = request.location
     if request.polygon:
         applied["polygon"] = request.polygon
+    if request.country_code:
+        applied["country_code"] = request.country_code
     return applied
 
 def _unsupported(
     area: ParsedArea,
-    radius_m: int | None,
+    radius_m: float | None,
     *,
     has_coords: bool,
 ) -> dict[str, Any]:
@@ -441,7 +593,7 @@ def _route_search(
     area: ParsedArea,
     query: str,
     categories: str,
-    radius_m: int | None,
+    radius_m: float | None,
 ) -> tuple[str, dict[str, Any], int | None]:
     """按 area 形态选择 text/around/polygon；禁止为 around 去猜坐标。"""
 
@@ -545,7 +697,7 @@ def _filter_geo(filters: dict[str, Any]) -> tuple[GeoPoint | None, int | None]:
         if error is not None:
             raise error
         if parsed is not None:
-            radius = parsed
+            radius = _clamp_radius(parsed, default=_DEFAULT_AROUND_RADIUS_M)
     return GeoPoint(lat=lat, lon=lon), radius
 
 def _detail_ids(
@@ -646,6 +798,58 @@ def _resolve_area(raw: Any, ctx: RuntimeContext | None) -> Any:
         return ctx.active_area
     return raw
 
+def _input_area(inputs: dict[str, Any], ctx: RuntimeContext | None) -> ParsedArea:
+    if inputs.get("bbox") is not None:
+        area = _parse_area({"bbox": inputs["bbox"]})
+        if area.bbox is None:
+            raise SearchInputError("bbox 需要 [west,south,east,north]", "invalid_area")
+        return area
+    if inputs.get("center") is not None:
+        center = inputs["center"]
+        if isinstance(center, (list, tuple)) and len(center) == 2:
+            center = {"lat": center[0], "lon": center[1]}
+        area = _parse_area(center)
+        if area.center is None:
+            raise SearchInputError("center 需要 WGS84 [lat,lon] 或坐标对象", "invalid_area")
+        return area
+    return _parse_area(_resolve_area(inputs.get("area"), ctx))
+
+def _country_code(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    code = raw.strip().upper() if isinstance(raw, str) else ""
+    if len(code) != 2 or not code.isascii() or not code.isalpha():
+        raise SearchInputError("country_code 必须是两字母国家或地区代码", "invalid_country_code")
+    return code
+
+def _select_provider(hint: str, country_code: str | None, area: ParsedArea) -> str:
+    if hint != "auto":
+        return hint
+    if country_code:
+        return _PROVIDER_AMAP if country_code == "CN" else _PROVIDER_OVERPASS
+    if area.center:
+        lon, lat = area.center.lon, area.center.lat
+    elif area.bbox:
+        lon = (area.bbox.west + area.bbox.east) / 2
+        lat = (area.bbox.south + area.bbox.north) / 2
+    elif area.polygon:
+        lon, lat = area.polygon[0]
+    else:
+        _load_dotenv()
+        geocoder = _env_value("GEOCODE_PROVIDER", "amap").lower()
+        default = _env_value(
+            "POI_DEFAULT_PROVIDER", _PROVIDER_OVERPASS if geocoder in {"global", "serpapi_maps"} else _PROVIDER_AMAP
+        ).lower()
+        if default == "google":
+            # Keep older deployments on the supported overseas backend.
+            return _PROVIDER_OVERPASS
+        if default not in _PROVIDERS:
+            raise EngineUnavailableError("POI_DEFAULT_PROVIDER 必须为 amap 或 overpass")
+        return default
+    from tool._region import is_mainland_china
+
+    return _PROVIDER_AMAP if is_mainland_china(lon, lat) else _PROVIDER_OVERPASS
+
 def _parse_area(raw: Any) -> ParsedArea:
     if raw is None or raw == "":
         return ParsedArea()
@@ -676,11 +880,12 @@ def _parse_area(raw: Any) -> ParsedArea:
         center = _center_from_mapping(raw)
         if center is not None:
             radius_raw = raw.get("radius_m", raw.get("radius"))
-            radius: int | None = None
+            radius: float | None = None
             if radius_raw is not None and radius_raw != "":
                 parsed, error = _parse_radius_m(radius_raw)
-                if error is None:
-                    radius = parsed
+                if error is not None:
+                    raise error
+                radius = parsed
             applied: dict[str, Any] = {"lat": center.lat, "lon": center.lon}
             if radius is not None:
                 applied["radius_m"] = radius
@@ -779,18 +984,18 @@ def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
         return None
     return tuple(points)
 
-def _parse_radius_m(raw: Any) -> tuple[int | None, SearchInputError | None]:
+def _parse_radius_m(raw: Any) -> tuple[float | None, SearchInputError | None]:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None, None
     value = _as_float(raw)
-    if value is None or value < 0:
+    if value is None or not math.isfinite(value) or value < 0:
         return None, SearchInputError("radius_m 必须是非负数", "invalid_radius")
-    return _clamp_radius(int(round(value)), default=0), None
+    return value, None
 
-def _clamp_radius(raw: int | None, *, default: int) -> int:
+def _clamp_radius(raw: float | None, *, default: int) -> int:
     if raw is None:
         return default
-    return max(_AROUND_RADIUS_MIN, min(_AROUND_RADIUS_MAX, raw))
+    return max(_AROUND_RADIUS_MIN, min(_AROUND_RADIUS_MAX, round(raw)))
 
 def _parse_top_k(raw: Any) -> int:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
@@ -810,19 +1015,25 @@ def _capped_top_k(requested: int, provider: PoiSearchProvider) -> int:
         value = _TOP_K_MAX
     return min(requested, min(value, _TOP_K_MAX))
 
-def _resolve_provider(ctx: RuntimeContext | None) -> PoiSearchProvider:
+def _resolve_provider(ctx: RuntimeContext | None, selected: str, *, require_selected: bool = False) -> PoiSearchProvider:
     extras = ctx.extras if ctx is not None else {}
     injected = extras.get("poi_search_provider")
-    if injected is not None:
+    if injected is not None and (not require_selected or _provider_name(injected) == selected):
         if not isinstance(injected, PoiSearchProvider):
             raise EngineUnavailableError("poi_search_provider 必须提供 search(request)")
         return injected
     _load_dotenv()
     if not _allow_real_api():
-        raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实 POI API")
+        raise EngineUnavailableError(
+            "ALLOW_REAL_TOOL_API=false，禁止调用真实 POI API", provider=selected, stage="configuration",
+        )
+    if selected == _PROVIDER_OVERPASS:
+        from tool.poi_search._osm import OverpassPoiSearchProvider
+
+        return OverpassPoiSearchProvider(ctx)
     api_key = _amap_api_key()
     if not api_key:
-        raise EngineUnavailableError("未配置 AMAP_WEB_KEY 或 AMAP_API_KEY")
+        raise EngineUnavailableError("未配置 AMAP_WEB_KEY 或 AMAP_API_KEY", provider=selected, stage="configuration")
     return AmapPoiSearchProvider(
         api_key=api_key,
         endpoint=_env_value("AMAP_POI_ENDPOINT", _DEFAULT_ENDPOINT),
@@ -853,33 +1064,122 @@ def _env_timeout() -> float:
             return value
     return _DEFAULT_TIMEOUT_SEC
 
+_PROVIDER_LABELS = {"amap": "高德 POI", "google": "Google Places"}
+_AMAP_ERROR_NAMES = frozenset({
+    "UNKNOWN_ERROR", "INVALID_USER_KEY", "INVALID_USER_IP", "INVALID_USER_DOMAIN",
+    "INSUFFICIENT_PRIVILEGES", "USERKEY_PLAT_NOMATCH", "DAILY_QUERY_OVER_LIMIT",
+    "ACCESS_TOO_FREQUENT", "SERVICE_NOT_AVAILABLE", "INVALID_PARAMS",
+    "MISSING_REQUIRED_PARAMS", "INVALID_REQUEST",
+})
+_GOOGLE_ERROR_NAMES = frozenset({
+    "CANCELLED", "UNKNOWN", "INVALID_ARGUMENT", "DEADLINE_EXCEEDED", "NOT_FOUND",
+    "ALREADY_EXISTS", "PERMISSION_DENIED", "RESOURCE_EXHAUSTED", "FAILED_PRECONDITION",
+    "ABORTED", "OUT_OF_RANGE", "UNIMPLEMENTED", "INTERNAL", "UNAVAILABLE",
+    "DATA_LOSS", "UNAUTHENTICATED",
+})
+
+
+def _provider_failure(
+    provider: str, payload: Any, http_status: int | None, *, http_error: bool = False,
+) -> EngineUnavailableError:
+    # Provider messages and proxy pages may echo URLs, request parameters or credentials.
+    data = payload if isinstance(payload, dict) else {}
+    label = _PROVIDER_LABELS[provider]
+    message = f"{label} HTTP {http_status}" if http_error else f"{label} 调用失败"
+    provider_code = None
+    if provider == "amap":
+        info = data.get("info")
+        if isinstance(info, str) and info in _AMAP_ERROR_NAMES:
+            message += f"：{info}"
+        code = data.get("infocode")
+        if isinstance(code, (str, int)) and not isinstance(code, bool):
+            digits = str(code)
+            if len(digits) == 5 and digits.isascii() and digits.isdecimal():
+                provider_code = digits
+                message += f" (infocode={digits})"
+    else:
+        error = data.get("error")
+        name = error.get("status") if isinstance(error, dict) else None
+        if isinstance(name, str) and name in _GOOGLE_ERROR_NAMES:
+            provider_code = name
+            message += f"：{name}"
+    return EngineUnavailableError(
+        message, "engine_unavailable" if http_error else "provider_error",
+        provider=provider, http_status=http_status, provider_code=provider_code,
+    )
+
+
 def _http_json(
     url: str,
     *,
     headers: dict[str, str],
     timeout_sec: float,
-    error_prefix: str,
-) -> Any:
-    request = urllib.request.Request(url, method="GET")
+    provider: str,
+    body: dict[str, Any] | None = None,
+    attempt_info: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], int | None]:
+    label = _PROVIDER_LABELS[provider]
+    http_status = None
+    request = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8") if body is not None else None
+    )
     for key, value in headers.items():
-        request.add_header(key, value)
+        request.add_unredirected_header(key, value)
+
+    def read_response(response):
+        nonlocal http_status
+        status = getattr(response, "status", None)
+        if isinstance(status, int) and 100 <= status <= 599:
+            http_status = status
+        return response.read()
+
+    diagnostics = {} if attempt_info is None else attempt_info
+
+    def open_attempt(outgoing, *, timeout):
+        diagnostics["sent"] = True
+        if (previous := diagnostics.get("previous_error")) and (control := current_call.get()):
+            control.record_retry(previous)
+        return urllib.request.urlopen(outgoing, timeout=timeout)
+
+    def record_amap_info(payload):
+        if attempt_info is not None and isinstance(payload, dict):
+            info = payload.get("info")
+            if isinstance(info, str) and info in (_AMAP_ERROR_NAMES | {"SERVER_IS_BUSY"}):
+                diagnostics["amap_info"] = info
+
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            raw = json.loads(response.read().decode("utf-8"))
+        # The POI search owns its retry across transport, HTTP and provider errors.
+        # Other callers keep the conservative transport-only reconnect.
+        data = read_with_retry(request, timeout=timeout_sec, read=read_response,
+                               replay_after_send=False, diagnostics=diagnostics,
+                               opener=open_attempt if attempt_info is not None else None,
+                               max_attempts=1 if attempt_info is not None else 2)
+        raw = json.loads(data.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise EngineUnavailableError(
-            f"{error_prefix} HTTP {exc.code}: {detail[:200]}",
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(
-            f"{error_prefix} 网络失败: {exc.reason}",
-        ) from exc
-    except (json.JSONDecodeError, TimeoutError, OSError) as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
-    if isinstance(raw, dict) and raw.get("error"):
-        raise EngineUnavailableError(f"{error_prefix} 失败: {raw['error']}")
-    return raw
+        payload = None
+        try:
+            with exc:
+                if exc.fp is not None:
+                    payload = json.loads(exc.read(8192))
+        except (OSError, IncompleteRead, ValueError, RecursionError):
+            pass
+        record_amap_info(payload)
+        error = _provider_failure(provider, payload, exc.code, http_error=True)
+        error.diagnostics["retry_count"] = diagnostics["retry_count"]
+        raise error from exc
+    except (HTTPException, OSError) as exc:
+        code, detail = classify_network_error(exc)
+        error = EngineUnavailableError(f"{label}：{detail}", code, provider=provider, http_status=http_status)
+        error.diagnostics["retry_count"] = diagnostics.get("retry_count", 0)
+        raise error from exc
+    except (ValueError, RecursionError) as exc:
+        raise EngineUnavailableError(f"{label} 返回无效 JSON", provider=provider, http_status=http_status) from exc
+    if not isinstance(raw, dict):
+        raise EngineUnavailableError(f"{label} 回执不是 JSON 对象", provider=provider, http_status=http_status)
+    record_amap_info(raw)
+    if raw.get("error"):
+        raise _provider_failure(provider, raw, http_status)
+    return raw, http_status
 
 def _append_query(endpoint: str, query: str) -> str:
     separator = "&" if urllib.parse.urlparse(endpoint).query else "?"
@@ -925,10 +1225,9 @@ def _normalize_hit(item: dict[str, Any], *, provider_name: str) -> dict[str, Any
     location = item.get("location")
     parsed = None
     if isinstance(location, dict):
-        lat = _as_float(location.get("lat"))
-        lon = _as_float(location.get("lon", location.get("lng")))
-        if lat is not None and lon is not None:
-            parsed = location_to_wgs84(lon, lat, location.get("crs") or _CRS_GCJ02)
+        point = _valid_point(location.get("lat"), location.get("lon", location.get("lng")))
+        if point is not None:
+            parsed = location_to_wgs84(point.lon, point.lat, location.get("crs") or _CRS_GCJ02)
     elif isinstance(location, str):
         parsed = _parse_location_string(location)
     if parsed is not None:
@@ -974,12 +1273,17 @@ def _parse_location_string(raw: Any) -> dict[str, float | str] | None:
     parts = raw.split(",")
     if len(parts) != 2:
         return None
-    lon = _as_float(parts[0])
-    lat = _as_float(parts[1])
-    if lon is None or lat is None:
+    point = _valid_point(parts[1], parts[0])
+    if point is None:
         return None
-    lon, lat = to_wgs84(lon, lat, _CRS_GCJ02)
+    lon, lat = to_wgs84(point.lon, point.lat, _CRS_GCJ02)
     return {"lon": lon, "lat": lat, "crs": CRS_WGS84}
+
+def _valid_point(raw_lat: Any, raw_lon: Any) -> GeoPoint | None:
+    lat, lon = _as_float(raw_lat), _as_float(raw_lon)
+    if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    return GeoPoint(lat=lat, lon=lon)
 
 def _format_location(point: GeoPoint) -> str:
     return f"{_fmt_coord(point.lon)},{_fmt_coord(point.lat)}"

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import importlib
+import asyncio
 import json
+import socket
+import ssl
+import time
 from datetime import date
 from io import BytesIO
 from typing import Any
@@ -11,8 +15,10 @@ from urllib.parse import parse_qs
 
 import pytest
 from PIL import Image
+from urllib3.exceptions import ReadTimeoutError
 
 from tool import execute
+from tool._call_control import CallControl, current_call
 from tool.contract import Observation, RuntimeContext
 from tool.runtime import FilesystemImageStore
 from tool.satellite_imagery_query import _query as query_mod
@@ -522,49 +528,36 @@ def test_center_radius_builds_bbox() -> None:
     assert bbox.south < 34.8 < bbox.north
 
 
-def test_copernicus_catalog_sends_bbox_and_bearer(monkeypatch: Any) -> None:
+@pytest.mark.parametrize("process_status", [200, 307, 429])
+def test_copernicus_query_reuses_catalog_session_and_closes_it(monkeypatch, tmp_path, process_status):
     calls: list[tuple[str, bytes | None, dict[str, str]]] = []
+    data_sessions = []
+    closed_sessions = []
 
-    class _FakeHttpResponse:
-        def __init__(self, payload: bytes) -> None:
-            self._body = payload
+    def fake_urlopen(request, timeout):
+        assert "openid-connect/token" in request.full_url
+        calls.append((request.full_url, request.data, dict(request.header_items())))
+        return _JsonResponse(b'{"access_token":"tok-1","expires_in":3600}')
 
-        def read(self) -> bytes:
-            return self._body
+    def fake_data_request(session, method, url, *, headers, data, timeout, stream, allow_redirects):
+        assert method == "POST" and timeout == 5.0
+        assert stream is True and allow_redirects is False
+        data_sessions.append(session)
+        calls.append((url, data, headers))
+        if url.endswith("/process"):
+            return _JsonResponse(_png_bytes(), status=process_status)
+        catalog = {"features": [_scene("S2_HTTP", "2024-06-12T03:11:00Z", 4.0, 10.0)]}
+        return _JsonResponse(json.dumps(catalog).encode("utf-8"))
 
-        def __enter__(self) -> _FakeHttpResponse:
-            return self
+    close = query_mod.requests.Session.close
 
-        def __exit__(self, *args: object) -> None:
-            return None
+    def fake_close(session):
+        closed_sessions.append(session)
+        close(session)
 
-    def fake_urlopen(request: Any, timeout: float = 0) -> _FakeHttpResponse:
-        del timeout
-        body = request.data if isinstance(request.data, (bytes, bytearray)) else None
-        headers = {str(key): str(value) for key, value in request.header_items()}
-        calls.append((request.full_url, bytes(body) if body else None, headers))
-        if "openid-connect/token" in request.full_url:
-            return _FakeHttpResponse(json.dumps({"access_token": "tok-1", "expires_in": 3600}).encode("utf-8"))
-        return _FakeHttpResponse(
-            json.dumps(
-                {
-                    "features": [
-                        {
-                            "id": "S2_HTTP",
-                            "collection": "sentinel-2-l2a",
-                            "bbox": [113.6, 34.8, 113.7, 34.9],
-                            "properties": {
-                                "datetime": "2024-06-12T03:11:00Z",
-                                "eo:cloud_cover": 4.0,
-                                "gsd": 10,
-                            },
-                        }
-                    ]
-                }
-            ).encode("utf-8")
-        )
-
-    monkeypatch.setattr("tool.satellite_imagery_query._query.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(query_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(query_mod.requests.Session, "request", fake_data_request)
+    monkeypatch.setattr(query_mod.requests.Session, "close", fake_close)
     provider = CopernicusProvider(
         client_id="id-1",
         client_secret="secret-1",
@@ -576,16 +569,20 @@ def test_copernicus_catalog_sends_bbox_and_bearer(monkeypatch: Any) -> None:
         preview_width=64,
         preview_height=64,
     )
-    rows = provider.search_scenes(
-        SceneSearchRequest(
-            bbox=BBox(west=113.6, south=34.8, east=113.7, north=34.9),
-            collections=("sentinel-2-l2a",),
-            cloud_cover_max=20,
-            limit=10,
-        )
-    )
-    assert rows and rows[0]["id"] == "S2_HTTP"
-    assert len(calls) == 2
+    area = {"bbox": [113.6, 34.8, 113.7, 34.9]}
+    observation = execute("satellite_imagery_query", "retrieve", purpose="transport regression", inputs={
+        "area": area, "time_range": "2024", "cloud_cover_max": 20, "resolution_m": 10,
+    }, ctx=RuntimeContext(extras={
+        "satellite_imagery_query_provider": provider, "artifact_dir": str(tmp_path),
+    }))
+    if process_status == 200:
+        assert observation.ok and observation.result["scene_id"] == "S2_HTTP"
+    else:
+        assert not observation.ok
+        assert observation.error_code == {307: "provider_error", 429: "rate_limited"}[process_status]
+    assert len(calls) == 3
+    assert len(data_sessions) == 2 and data_sessions[0] is data_sessions[1]
+    assert closed_sessions == [data_sessions[0]]
     token_url, token_body, _token_headers = calls[0]
     assert "openid-connect/token" in token_url
     assert token_body is not None
@@ -600,33 +597,69 @@ def test_copernicus_catalog_sends_bbox_and_bearer(monkeypatch: Any) -> None:
     assert "application/geo+json" in accept
     assert catalog_body is not None
     payload = json.loads(catalog_body.decode("utf-8"))
-    assert payload["bbox"] == [113.6, 34.8, 113.7, 34.9]
+    assert payload["bbox"] == area["bbox"]
     assert payload["collections"] == ["sentinel-2-l2a"]
     assert payload["filter-lang"] == "cql2-json"
     assert payload["filter"]["op"] == "<"
     assert payload["filter"]["args"][1] == 20
     assert "query" not in payload
+    assert calls[2][2]["Authorization"] == "Bearer tok-1"
+
+
+def test_stdio_server_lifespan_reuses_auth_and_data_connection_until_shutdown(tmp_path, monkeypatch):
+    from mcp import Client
+    from tool.mcp.server import create_server
+    from tool.mcp.session import McpSession
+
+    for key, value in {"ALLOW_REAL_TOOL_API": "true", "COPERNICUS_CLIENT_ID": "test-id",
+                       "COPERNICUS_CLIENT_SECRET": "test-secret"}.items():
+        monkeypatch.setenv(key, value)
+    logins, connections, closes = [], [], []
+
+    def auth(request, timeout):
+        logins.append(True)
+        return _JsonResponse(b'{"access_token":"mock","expires_in":3600}')
+
+    def catalog(session, *args, **kwargs):
+        connections.append(session)
+        return _JsonResponse(b'{"features":[]}')
+
+    monkeypatch.setattr(query_mod.urllib.request, "urlopen", auth)
+    monkeypatch.setattr(query_mod.requests.Session, "request", catalog)
+    monkeypatch.setattr(query_mod.requests.Session, "close", lambda session: closes.append(session))
+    bound = McpSession(workspace_dir=tmp_path)
+    server = create_server(bound)
+    args = {"purpose": "connection reuse", "area": {"bbox": [13.3, 52.5, 13.4, 52.6]}, "resolution_m": 10}
+
+    async def check():
+        async with Client(server, mode="legacy") as client:
+            for _ in range(2):
+                result = await client.call_tool("satellite_imagery_query__retrieve", args)
+                assert json.loads(result.content[0].text)["ok"]
+            monkeypatch.setenv("ALLOW_REAL_TOOL_API", "false")
+            blocked = await client.call_tool("satellite_imagery_query__retrieve", args)
+            assert not json.loads(blocked.content[0].text)["ok"]
+            assert not closes
+        assert len(logins) == 1
+        assert len(connections) == 2 and connections[0] is connections[1]
+        assert closes == [connections[0]]
+        assert query_mod._MCP_PROVIDER_KEY not in bound.ctx.extras
+
+    asyncio.run(check())
 
 
 def test_catalog_keeps_scenes_when_one_collection_cannot_be_resolved(
     monkeypatch: Any,
 ) -> None:
-    import urllib.error
-
     def fake_urlopen(request: Any, timeout: float = 0) -> Any:
-        del timeout
-        if request.full_url.endswith("/token"):
-            return _JsonResponse(json.dumps({"access_token": "tok-1", "expires_in": 3600}).encode("utf-8"))
-        body = json.loads(request.data.decode("utf-8"))
+        assert request.full_url.endswith("/token")
+        return _JsonResponse(b'{"access_token":"tok-1","expires_in":3600}')
+
+    def fake_data_request(_session, _method, _url, *, data, **_kwargs):
+        body = json.loads(data)
         collection = body["collections"][0]
         if collection == "landsat-tm-l2":
-            raise urllib.error.HTTPError(
-                request.full_url,
-                500,
-                "error",
-                hdrs=None,  # type: ignore[arg-type]
-                fp=_BytesReader(b'{"code":500,"description":"Unable to resolve: LTML2"}'),
-            )
+            return _JsonResponse(b"", status=500)
         assert "datetime" in body
         return _JsonResponse(
             json.dumps(
@@ -642,7 +675,8 @@ def test_catalog_keeps_scenes_when_one_collection_cannot_be_resolved(
             ).encode("utf-8")
         )
 
-    monkeypatch.setattr("tool.satellite_imagery_query._query.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr(query_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(query_mod.requests.Session, "request", fake_data_request)
     provider = CopernicusProvider(
         client_id="id-1",
         client_secret="secret-1",
@@ -654,17 +688,20 @@ def test_catalog_keeps_scenes_when_one_collection_cannot_be_resolved(
         preview_width=64,
         preview_height=64,
     )
-    rows = provider.search_scenes(
-        SceneSearchRequest(
-            bbox=BBox(west=113.6, south=34.8, east=113.7, north=34.9),
-            collections=("landsat-tm-l2", "sentinel-2-l2a"),
-            limit=5,
+    try:
+        rows = provider.search_scenes(
+            SceneSearchRequest(
+                bbox=BBox(west=113.6, south=34.8, east=113.7, north=34.9),
+                collections=("landsat-tm-l2", "sentinel-2-l2a"),
+                limit=5,
+            )
         )
-    )
+    finally:
+        provider.close()
     assert [item["id"] for item in rows] == ["S2_OK"]
 
 
-def test_transport_drop_is_retried_twice(monkeypatch: Any) -> None:
+def test_oauth_retries_confirmed_dns_failure_twice(monkeypatch: Any) -> None:
     attempts = {"count": 0}
 
     class _FakeHttpResponse:
@@ -681,7 +718,7 @@ def test_transport_drop_is_retried_twice(monkeypatch: Any) -> None:
         del request, timeout
         attempts["count"] += 1
         if attempts["count"] < 3:
-            raise query_mod.urllib.error.URLError(OSError(10054, "远程主机强迫关闭了一个现有的连接"))
+            raise query_mod.urllib.error.URLError(socket.gaierror())
         return _FakeHttpResponse()
 
     monkeypatch.setattr(query_mod.urllib.request, "urlopen", fake_urlopen)
@@ -710,7 +747,7 @@ def test_http_error_is_not_retried(monkeypatch: Any) -> None:
             500,
             "error",
             hdrs=None,  # type: ignore[arg-type]
-            fp=_BytesReader(b'{"code":500,"description":"Unable to resolve: LETML2"}'),
+            fp=BytesIO(b'{"code":500,"description":"Unable to resolve: LETML2"}'),
         )
 
     monkeypatch.setattr(query_mod.urllib.request, "urlopen", fake_urlopen)
@@ -726,20 +763,138 @@ def test_http_error_is_not_retried(monkeypatch: Any) -> None:
     assert attempts["count"] == 1
 
 
-class _BytesReader:
-    def __init__(self, payload: bytes) -> None:
-        self._payload = payload
+@pytest.mark.parametrize(("operation", "wrapped_error", "error_code", "attempts"), [
+    ("Process", ssl.SSLEOFError(), "tls_eof", 1),
+    ("Process", ssl.SSLCertVerificationError(), "tls_certificate_failed", 1),
+    ("Process", ReadTimeoutError(None, "/process", "timed out"), "timeout", 1),
+    ("Process", socket.gaierror(), "dns_resolution_failed", 3),
+    ("Process", query_mod.requests.exceptions.ConnectTimeout(), "timeout", 3),
+    ("Catalog", ReadTimeoutError(None, "/catalog", "timed out"), "timeout", 3),
+    ("Catalog", ssl.SSLEOFError(), "tls_eof", 3),
+])
+def test_pooled_http_preserves_budget_and_network_error_classification(monkeypatch, operation, wrapped_error, error_code, attempts):
+    timeouts = []
 
-    def read(self) -> bytes:
-        return self._payload
+    def fake_request(_session, _method, _url, *, timeout, **_kwargs):
+        timeouts.append(timeout)
+        if isinstance(wrapped_error, query_mod.requests.exceptions.RequestException):
+            raise wrapped_error
+        raise query_mod.requests.exceptions.ConnectionError(OSError(wrapped_error))
+
+    control = CallControl(deadline=time.monotonic() + 30.0)
+    monkeypatch.setattr(control.cancelled, "wait", lambda _: False)
+    monkeypatch.setattr(query_mod.requests.Session, "request", fake_request)
+    context = current_call.set(control)
+    try:
+        with query_mod.requests.Session() as session, pytest.raises(query_mod.EngineUnavailableError) as caught:
+            query_mod._http_bytes("https://example.invalid", method="POST", headers={}, body=b"{}",
+                                  timeout_sec=60.0, error_prefix=f"Copernicus {operation}", data_session=session)
+    finally:
+        current_call.reset(context)
+    assert caught.value.error_code == error_code
+    assert control.provider_stage == ("preview" if operation == "Process" else "catalog")
+    assert len(timeouts) == attempts
+    assert control.retry_diagnostics().get("retry_count", 0) == attempts - 1
+    assert all(0 < timeout <= 30.0 for timeout in timeouts)
+
+
+@pytest.mark.parametrize(("operation", "transport"), [("OAuth", "urllib"), ("Process", "requests")])
+def test_copernicus_metered_post_not_replayed_when_response_truncates(monkeypatch, operation, transport):
+    from http.client import IncompleteRead
+    from unittest.mock import MagicMock
+
+    response = MagicMock()
+    response.__enter__.return_value = response
+    response.status_code = 200
+    response.read.side_effect = IncompleteRead(b"p", 30)
+    response.iter_content.side_effect = query_mod.requests.exceptions.ChunkedEncodingError(IncompleteRead(b"p", 30))
+    opening = MagicMock(return_value=response)
+    if transport == "urllib":
+        session = None
+        monkeypatch.setattr(query_mod.urllib.request, "urlopen", opening)
+    else:
+        session = MagicMock()
+        session.request = opening
+    with pytest.raises(query_mod.EngineUnavailableError) as caught:
+        query_mod._http_bytes("https://example.invalid", method="POST", headers={}, body=b"fixture",
+                              timeout_sec=5.0, error_prefix=f"Copernicus {operation}", data_session=session)
+    assert caught.value.error_code == "remote_disconnected"
+    assert caught.value.diagnostics["retry_count"] == 0
+    assert caught.value.diagnostics["transport_stage"] == "read_body"
+    assert opening.call_count == 1
+
+
+def test_process_can_reconnect_if_the_pooled_connection_never_sent_the_request(monkeypatch):
+    from unittest.mock import Mock
+    from urllib3.connection import HTTPSConnection
+
+    connection = HTTPSConnection("process.invalid")
+    new_conn = Mock(side_effect=ssl.SSLEOFError("simulated connection failure"))
+    monkeypatch.setattr(connection, "_new_conn", new_conn)
+
+    def open_fixture(*args, **kwargs):
+        try:
+            connection.connect()
+        except ssl.SSLEOFError as exc:
+            raise query_mod.requests.exceptions.SSLError(exc) from exc
+        pytest.fail("fixture unexpectedly established a connection")
+
+    session = Mock(spec=query_mod.requests.Session)
+    session.request.side_effect = open_fixture
+    with pytest.raises(query_mod.EngineUnavailableError) as caught:
+        query_mod._http_bytes("https://process.invalid", method="POST", headers={}, body=b"fixture",
+                              timeout_sec=5.0, error_prefix="Copernicus Process", data_session=session)
+    assert new_conn.call_count == 3
+    assert caught.value.error_code == "tls_eof"
+    assert caught.value.diagnostics["retry_count"] == 2
+
+
+@pytest.mark.parametrize(("collection", "qa", "bands"), [
+    ("sentinel-2-l2a", "SCL", ("B04", "B03", "B02")),
+    ("landsat-ot-l2", "BQA", ("B04", "B03", "B02")),
+    ("landsat-etm-l2", "BQA", ("B03", "B02", "B01")),
+    ("landsat-tm-l2", "BQA", ("B03", "B02", "B01")),
+])
+def test_process_requests_rgba_and_native_quality_flags(monkeypatch, collection, qa, bands):
+    provider = CopernicusProvider(client_id="id", client_secret="secret", catalog_endpoint="",
+        process_endpoint="https://example.invalid/process", token_endpoint="", timeout_sec=3,
+        user_agent="test", preview_width=32, preview_height=32)
+    scene = query_mod.SceneRecord("scene", "2024-07-01", date(2024, 7, 1), collection, 30)
+    request = PreviewRequest(BBox(13.36, 52.50, 13.43, 52.54), scene, 32, 32)
+    def capture(url, body, *, error_prefix, accept):
+        script = body["evalscript"]
+        assert f'"{qa}"' in script and '"dataMask"' in script and "bands: 4" in script
+        assert "2.5 * sample." + ", 2.5 * sample.".join(bands) in script
+        assert accept == body["output"]["responses"][0]["format"]["type"] == "image/png"
+        return b"preview"
+    monkeypatch.setattr(provider, "_post_bytes", capture)
+    assert provider.fetch_preview(request) == b"preview"
+
+
+def test_invalid_preview_preserves_last_usable_scene():
+    provider = FakeSatelliteProvider()
+    ctx = RuntimeContext(extras={"satellite_imagery_query_provider": provider})
+    area = {"bbox": [113.5, 34.7, 113.8, 34.9]}
+    original = _call("retrieve", inputs={"area": area}, provider=provider, ctx=ctx)
+    provider.png = b"upstream returned a non-image"
+    failed = _call("change_time", inputs={"area": area, "time_range": "2023",
+                   "source_result": original.session}, provider=provider, ctx=ctx)
+    assert original.ok and failed.error_code == "invalid_response"
+    saved = query_mod._load_session({"source_result": original.session}, ctx, required=True)
+    assert saved.scene_id == original.result["scene_id"]
+    assert saved.image_id == original.result["image_id"]
 
 
 class _JsonResponse:
-    def __init__(self, payload: bytes) -> None:
+    def __init__(self, payload: bytes, *, status: int = 200) -> None:
         self._payload = payload
+        self.status_code = status
 
     def read(self) -> bytes:
         return self._payload
+
+    def iter_content(self, chunk_size: int):
+        yield self._payload
 
     def __enter__(self) -> _JsonResponse:
         return self

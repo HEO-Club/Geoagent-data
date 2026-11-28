@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import ssl
 from typing import Any
 
 import urllib.error
@@ -11,7 +12,9 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tool import execute
+from tool._call_control import CallControl, current_call
 from tool.contract import Observation, RuntimeContext
+from tool.mcp.session import McpSession
 from tool.osm_query import _query as osm_mod
 from tool.osm_query._query import OsmQueryRequest
 from tool.runtime import InMemoryResultStore
@@ -379,8 +382,9 @@ class _FakeHttpResponse:
             payload if isinstance(payload, bytes) else __import__("json").dumps(payload).encode("utf-8")
         )
 
-    def read(self) -> bytes:
-        return self._body
+    def read1(self, size: int) -> bytes:
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
 
     def __enter__(self) -> _FakeHttpResponse:
         return self
@@ -407,6 +411,33 @@ def test_image_only_is_missing_input() -> None:
     assert observation.error_code == "missing_input"
     assert observation.error is not None
     assert "不会看图" in observation.error
+
+
+@pytest.mark.parametrize("invalid", [["primary"], {"any": "primary"}])
+def test_osm_tag_error_identifies_key_and_can_be_corrected(invalid: Any) -> None:
+    provider = FakeOsmQueryProvider()
+    area = {"bbox": [113.62, 34.72, 113.64, 34.74], "area": None}
+    failed = _query(inputs={**area, "tags": {"highway": invalid}}, provider=provider)
+    assert not failed.ok and failed.error_code == "invalid_input"
+    assert "tags['highway']" in failed.error and '"*"' in failed.error
+    assert not provider.calls
+    fixed = _query(inputs={**area, "tags": {"highway": "*"}}, provider=provider)
+    assert fixed.ok and '["highway"]' in provider.calls[-1].ql
+
+
+def test_injected_client_honors_advertised_null_wildcard_and_reports_nested_value() -> None:
+    client = FakeOverpassClient()
+    ctx = _ctx(client)
+    bbox = [113.62, 34.72, 113.64, 34.74]
+    failed = execute("osm_query", "query", purpose="核对道路标签", inputs={
+        "bbox": bbox, "tags": {"highway": ["primary"]},
+    }, ctx=ctx)
+    assert not failed.ok and "tags['highway']" in failed.error
+    assert not client.calls
+    fixed = execute("osm_query", "query", purpose="查询全部道路", inputs={
+        "bbox": bbox, "tags": {"highway": None},
+    }, ctx=ctx)
+    assert fixed.ok and '["highway"]' in client.calls[-1]
 
 
 def test_structured_area_and_tags_generate_ql_without_agent_code() -> None:
@@ -666,6 +697,36 @@ def test_overpass_http_posts_ql(monkeypatch: Any) -> None:
     assert any("WGS84" in item for item in observation.result["assumptions"])
 
 
+def test_admin_lookup_and_feature_query_share_overpass_deadline(monkeypatch: Any) -> None:
+    now = [16.0]
+    calls = []
+    monkeypatch.setattr(osm_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("OSM_QUERY_TIMEOUT_SEC", "25")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "https://overpass-api.de/api/interpreter")
+
+    def reply(url, *, body, timeout_sec, **kwargs):
+        ql = parse_qs(body.decode())["data"][0]
+        calls.append((timeout_sec, ql))
+        if len(calls) == 1:
+            assert '[timeout:25]' in ql and timeout_sec == 30
+            now[0] += 26
+            return {"elements": [{"type": "area", "id": 3600123456,
+                                   "tags": {"name": "郑州市", "boundary": "administrative", "admin_level": "5"}}]}
+        assert '[timeout:18]' in ql and timeout_sec == 18
+        now[0] += timeout_sec
+        raise osm_mod.EngineUnavailableError("busy", "timeout")
+
+    monkeypatch.setattr(osm_mod, "_http_post_json", reply)
+    token = current_call.set(CallControl(deadline=60.0))
+    try:
+        obs = execute("osm_query", "query", purpose="聚合预算", inputs={"area": "郑州市", "tags": {"highway": "primary"}})
+    finally:
+        current_call.reset(token)
+    assert not obs.ok and obs.error_code == "timeout"
+    assert len(calls) == 2 and now[0] == 60
+
+
 def _public_overpass_provider(**kwargs: Any) -> osm_mod.OverpassProvider:
     settings: dict[str, Any] = {"retry_attempts": 1}
     settings.update(kwargs)
@@ -696,6 +757,81 @@ def test_overpass_asks_next_public_server_after_502(monkeypatch: Any) -> None:
     assert payload["elements"][0]["id"] == 123
 
 
+def test_incomplete_overpass_response_advances_once_to_next_mirror(monkeypatch):
+    first = _FakeHttpResponse({"elements": []})
+    first.length = 300  # The JSON prefix happens to parse, but the HTTP body was cut short.
+    responses = [first, _FakeHttpResponse(_sample_elements())]
+    hosts = []
+
+    def urlopen(request, timeout):
+        hosts.append(urlparse(request.full_url).hostname)
+        return responses.pop(0)
+
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", urlopen)
+    result = _public_overpass_provider().query(OsmQueryRequest(
+        ql='[out:json][timeout:25];way["highway"];out geom;', timeout_sec=25, operation="query",
+    ))
+    assert result["elements"][0]["id"] == 123
+    assert hosts == ["overpass-api.de", "overpass.private.coffee"]
+
+
+@pytest.mark.parametrize(("budget_sec", "mirror_sec"), [(12, 4), (60, 8)])
+def test_slow_public_overpass_mirror_preserves_time_for_next_mirror(
+    monkeypatch: Any, budget_sec: int, mirror_sec: int,
+) -> None:
+    now = [0.0]
+    calls = []
+    monkeypatch.setattr(osm_mod.time, "monotonic", lambda: now[0])
+
+    def fake_urlopen(request, timeout):
+        host = urlparse(request.full_url).hostname
+        calls.append((host, timeout))
+        if host == "overpass-api.de":
+            now[0] += timeout
+            raise TimeoutError()
+        return _FakeHttpResponse(_sample_elements())
+
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", fake_urlopen)
+    control = CallControl()
+    payload = _public_overpass_provider(total_timeout_sec=budget_sec, call_control=control).query(
+        OsmQueryRequest(ql='[out:json][timeout:25];way["highway"];out geom;', timeout_sec=25, operation="query")
+    )
+    assert calls == [("overpass-api.de", mirror_sec), ("overpass.private.coffee", mirror_sec)]
+    assert payload["elements"][0]["id"] == 123
+    diagnostics = control.transport_diagnostics()
+    assert diagnostics["endpoint_attempt_count"] == 2 and diagnostics["call_retry_count"] == 0
+    assert [(a["elapsed_ms"], a["outcome"]) for a in diagnostics["attempts"]] == [
+        (mirror_sec * 1000, "error"), (0, "success"),
+    ]
+
+
+def test_mcp_osm_reports_public_mirror_failures_across_retry_rounds(monkeypatch: Any, tmp_path) -> None:
+    def fake_urlopen(request, timeout):
+        host = urlparse(request.full_url).hostname
+        if host == "overpass.private.coffee":
+            raise ssl.SSLEOFError()
+        status = 502 if host == "overpass-api.de" else 504
+        raise urllib.error.HTTPError(request.full_url, status, "busy", None, None)
+
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", fake_urlopen)
+    session = McpSession(workspace_dir=tmp_path)
+    session.ctx.extras["osm_query_provider"] = _public_overpass_provider(retry_attempts=2, sleep=lambda _delay: None)
+    result = session.call(
+        "osm_query__query",
+        {"purpose": "验证默认镜像的失败证据", "bbox": [13.400, 52.510, 13.401, 52.511], "tags": {"highway": "*"}},
+    )
+    assert result["ok"] is False
+    expected_failures = [
+        ("overpass-api.de", "provider_error", 502),
+        ("overpass.private.coffee", "tls_eof", None),
+        ("maps.mail.ru", "provider_error", 504),
+    ]
+    assert [
+        (attempt["endpoint_host"], attempt["error_code"], attempt.get("http_status"))
+        for attempt in result["diagnostics"]["attempts"]
+    ] == expected_failures * 2
+
+
 def test_overpass_retries_after_every_server_is_busy(monkeypatch: Any) -> None:
     hosts: list[str] = []
     delays: list[float] = []
@@ -724,6 +860,23 @@ def test_overpass_retries_after_every_server_is_busy(monkeypatch: Any) -> None:
     ]
     assert delays == [15.0, 30.0]
     assert payload["elements"][0]["id"] == 123
+
+
+def test_overpass_skips_retry_when_backoff_cannot_fit_remaining_budget(monkeypatch: Any) -> None:
+    hosts = []
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        hosts.append(urlparse(request.full_url).hostname)
+        raise urllib.error.HTTPError(request.full_url, 502, "busy", None, None)
+
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(osm_mod.EngineUnavailableError):
+        _public_overpass_provider(retry_attempts=3, total_timeout_sec=10, sleep=delays.append).query(
+            OsmQueryRequest(ql="busy", timeout_sec=25, operation="query")
+        )
+    assert hosts == ["overpass-api.de", "overpass.private.coffee", "maps.mail.ru"]
+    assert not delays
 
 
 def test_overpass_stops_on_query_syntax_error(monkeypatch: Any) -> None:
@@ -758,6 +911,189 @@ def test_overpass_reports_all_three_servers_when_each_is_busy(monkeypatch: Any) 
             OsmQueryRequest(ql="busy", timeout_sec=25, operation="query")
         )
     assert hosts == ["overpass-api.de", "overpass.private.coffee", "maps.mail.ru"]
+
+
+def test_overpass_cancellation_prevents_failover(monkeypatch: Any) -> None:
+    control = CallControl()
+    hosts = []
+
+    def disconnected(request, timeout):
+        hosts.append(urlparse(request.full_url).hostname)
+        control.cancelled.set()
+        raise ConnectionResetError()
+
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", disconnected)
+    with pytest.raises(osm_mod.EngineUnavailableError) as stopped:
+        _public_overpass_provider(call_control=control).query(OsmQueryRequest("ql", 25, "query"))
+    assert stopped.value.error_code == "cancelled"
+    assert hosts == ["overpass-api.de"]
+
+
+def test_overpass_deadline_stops_trickling_response(monkeypatch: Any) -> None:
+    now = [0.0]
+    monkeypatch.setattr(osm_mod.time, "monotonic", lambda: now[0])
+
+    class Trickle(_FakeHttpResponse):
+        def read1(self, size):
+            now[0] += 1.0
+            return b" "
+
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", lambda *args, **kwargs: Trickle(b""))
+    with pytest.raises(osm_mod.EngineUnavailableError) as stopped:
+        _public_overpass_provider(total_timeout_sec=3).query(OsmQueryRequest("ql", 25, "query"))
+    assert stopped.value.error_code == "timeout"
+    assert now[0] == 3
+
+
+@pytest.mark.parametrize(
+    ("bbox", "regional_url", "regional_fails"),
+    [
+        ([13.400, 52.510, 13.401, 52.511], "https://ovp.dresel.systems/api/interpreter", True),
+        ([139.7665, 35.6808, 139.7680, 35.6817], "https://ovp.dresel.systems/api-as/interpreter", False),
+    ],
+    ids=["berlin-http-error", "tokyo-empty-result"],
+)
+def test_osm_mcp_uses_regional_endpoint_then_falls_back_to_globals(
+    monkeypatch: Any, tmp_path: Any, bbox: list[float], regional_url: str, regional_fails: bool,
+) -> None:
+    requests: list[str] = []
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeHttpResponse:
+        requests.append(request.full_url)
+        if request.full_url == regional_url:
+            if regional_fails:
+                raise urllib.error.HTTPError(request.full_url, 502, "busy", None, None)
+            return _FakeHttpResponse({"elements": []})
+        return _FakeHttpResponse(_sample_elements())
+
+    monkeypatch.setattr(osm_mod, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "true")
+
+    payload = McpSession(workspace_dir=tmp_path).call(
+        "osm_query__query", {"purpose": "验证区域道路查询", "bbox": bbox, "tags": {"highway": "*"}},
+    )
+
+    assert payload["ok"] is True
+    assert payload["result"]["elements"]
+    assert requests == [regional_url, osm_mod._DEFAULT_ENDPOINTS[0]]
+
+
+@pytest.mark.parametrize(
+    ("bbox", "regional_path"),
+    [
+        ([-74.0060, 40.7126, -74.0050, 40.7134], "/api-na/interpreter"),
+        ([-90.5157, 14.6396, -90.5128, 14.6421], "/api-ca/interpreter"),
+        ([-46.6347, -23.5509, -46.6332, -23.5499], "/api-sa/interpreter"),
+        ([36.8202, -1.2864, 36.8212, -1.2855], "/api-af/interpreter"),
+        ([151.2088, -33.8697, 151.2102, -33.8684], "/api-oc/interpreter"),
+    ],
+    ids=["new-york", "guatemala-city", "sao-paulo", "nairobi", "sydney"],
+)
+def test_osm_mcp_returns_roads_from_covering_regional_endpoint(
+    monkeypatch: Any, tmp_path: Any, bbox: list[float], regional_path: str,
+) -> None:
+    requests: list[str] = []
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeHttpResponse:
+        requests.append(request.full_url)
+        return _FakeHttpResponse(_sample_elements())
+
+    monkeypatch.setattr(osm_mod, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "true")
+
+    payload = McpSession(workspace_dir=tmp_path).call(
+        "osm_query__query", {"purpose": "验证区域道路查询", "bbox": bbox, "tags": {"highway": "*"}},
+    )
+
+    assert payload["ok"] is True
+    assert payload["result"]["elements"]
+    assert requests == [f"https://ovp.dresel.systems{regional_path}"]
+
+
+@pytest.mark.parametrize(
+    ("operation", "lat", "lon", "radius", "filters", "regional_path"),
+    [
+        ("query", 6.9314456, 79.8460198, 200, {"tags": {"highway": "*"}}, "/api-as/interpreter"),
+        ("query", 13.4779157, -88.1746834, 300, {"tags": {"name": "Iglesia El Calvario"}}, "/api-ca/interpreter"),
+        ("count", 13.4779157, -88.1746834, 300, {"tags": {"amenity": "place_of_worship"}}, "/api-ca/interpreter"),
+        ("crossings", 6.9314456, 79.8460198, 200, {"line_tags": {"railway": "rail"}}, "/api-as/interpreter"),
+    ],
+    ids=["colombo-road", "san-miguel-church", "count-in-circle", "crossings-in-circle"],
+)
+def test_mcp_routes_circle_to_regional_endpoint_without_changing_ql(
+    monkeypatch, tmp_path, operation, lat, lon, radius, filters, regional_path,
+):
+    sent = []
+
+    def fake_urlopen(request, timeout):
+        ql = parse_qs(request.data.decode("ascii"))["data"][0]
+        sent.append((request.full_url, ql))
+        if operation == "count":
+            return _FakeHttpResponse({"elements": [{"type": "count", "tags": {"total": "1"}}]})
+        return _FakeHttpResponse(_sample_elements())
+
+    monkeypatch.setattr(osm_mod, "_load_dotenv", lambda: None)
+    monkeypatch.setattr(osm_mod.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "true")
+    center = {"lat": lat, "lon": lon}
+    # count exposes the circle via area, while query and crossings also accept center/radius_m.
+    scope = {"area": {**center, "radius_m": radius}} if operation == "count" else {"center": center, "radius_m": radius}
+    receipt = McpSession(workspace_dir=tmp_path).call(
+        f"osm_query__{operation}", {"purpose": "核对圆形查询的区域端点和原始范围", **scope, **filters},
+    )
+    assert receipt["ok"], receipt["error"]
+    assert len(sent) == 1
+    url, ql = sent[0]
+    assert url == f"https://ovp.dresel.systems{regional_path}"
+    assert f"(around:{radius},{lat},{lon})" in ql
+
+
+@pytest.mark.parametrize(
+    ("lat", "lon", "radius"),
+    [(6.9314456, 79.8460198, 2_000_000), (0.0, 179.9999, 1000), (89.9999, 10.0, 1000)],
+    ids=["extends-beyond-covered-region", "crosses-date-line", "includes-pole"],
+)
+def test_uncovered_circle_uses_global_endpoints(monkeypatch, lat, lon, radius):
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "true")
+    scope = osm_mod.QueryScope(kind="around_point", center=osm_mod.GeoPoint(lat, lon), radius_m=radius)
+    assert osm_mod._overpass_endpoints(scope) == osm_mod._DEFAULT_ENDPOINTS
+
+
+@pytest.mark.parametrize(
+    "bbox",
+    [None, [0.0, -80.0, 1.0, -79.0], [13.400, 35.6808, 139.7680, 52.511]],
+    ids=["unscoped", "outside-coverage", "cross-region"],
+)
+def test_regional_overpass_preserves_global_defaults_outside_coverage(monkeypatch: Any, bbox: list[float] | None) -> None:
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "true")
+    scope = osm_mod.QueryScope(kind="bbox", bbox=osm_mod.BBox(*bbox)) if bbox is not None else None
+
+    assert osm_mod._overpass_endpoints(scope) == osm_mod._DEFAULT_ENDPOINTS
+
+
+@pytest.mark.parametrize("scope", [
+    osm_mod.QueryScope(kind="bbox", bbox=osm_mod.BBox(13.400, 52.510, 13.401, 52.511)),
+    osm_mod.QueryScope(kind="around_point", center=osm_mod.GeoPoint(52.51, 13.4), radius_m=200),
+])
+def test_regional_overpass_is_opt_in_and_explicit_endpoint_overrides_it(monkeypatch: Any, scope) -> None:
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "false")
+    assert osm_mod._overpass_endpoints(scope) == osm_mod._DEFAULT_ENDPOINTS
+
+    explicit = osm_mod._DEFAULT_ENDPOINTS[-1]
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "true")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", explicit)
+    assert osm_mod._overpass_endpoints(scope) == (explicit,)
 
 
 def test_custom_overpass_endpoint_requires_explicit_opt_in(monkeypatch: Any) -> None:

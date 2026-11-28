@@ -84,7 +84,7 @@ def _spec_for_operation(tool: ToolDefinition, operation: ToolOperation) -> McpTo
     required: list[str] = [PURPOSE_FIELD]
     if schema is not None:
         for field in schema.fields:
-            properties[field.name] = _field_schema(field)
+            properties[field.name] = _field_schema(tool.name, field)
             if field.required and field.name not in required:
                 required.append(field.name)
     description_parts = [
@@ -110,22 +110,48 @@ def _spec_for_operation(tool: ToolDefinition, operation: ToolOperation) -> McpTo
     )
 
 
-def _field_schema(field: InputFieldSpec) -> dict[str, Any]:
+def _field_schema(tool: str, field: InputFieldSpec) -> dict[str, Any]:
     """目录字段转 JSON Schema；非 JSON 基本类型不在 MCP 层卡死类型。"""
 
     parts = [field.description.strip()]
     if field.acquisition_hint.strip():
         parts.append(field.acquisition_hint.strip())
-    if field.context_default is not None:
+    # Stage 3 binds these to a concrete step before execution. A live MCP call has no such roots.
+    if field.context_default not in (None, "$previous_coordinates", "$previous_candidates"):
         parts.append(f"可引用 {field.context_default}。")
     shape_note = _SHAPE_NOTES.get(field.type)
-    if shape_note:
+    if shape_note and (tool, field.name) != ("poi_search", "center"):
         parts.append(shape_note)
     schema: dict[str, Any] = {"description": " ".join(part for part in parts if part)}
     if field.type in _JSON_SCHEMA_TYPES:
         schema["type"] = field.type
         if field.type == "array" and field.item_type in _JSON_SCHEMA_TYPES:
             schema["items"] = {"type": field.item_type}
+    if tool == "osm_query" and (field.name == "tags" or field.name.endswith("_tags")):
+        schema["additionalProperties"] = {"type": ["string", "number", "boolean", "null"]}
+        schema["description"] += ' 每个标签填一个字符串、数值、布尔值或 null。查所有道路可用 {"highway":"*"}。'
+    if tool == "osm_query" and field.name == "return_geometry":
+        schema["description"] += " 核对名称和标签可传 false。需要比对道路走向、建筑轮廓或其他几何时传 true。"
+    if tool == "poi_search" and field.name == "query":
+        schema["description"] += " 核验具名地标时填写地标名，并用有依据的 bbox 或中心点与半径限定范围。"
+    if tool == "image_edit" and field.name == "region":
+        axes = ["x1", "y1", "x2", "y2"]
+        schema["anyOf"] = [
+            {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
+            {
+                "type": "object",
+                "properties": {
+                    **{axis: {"type": "number"} for axis in axes},
+                    "coordinate_space": {"type": "string", "enum": ["auto", "pixels", "normalized"]},
+                },
+                "required": axes,
+                "additionalProperties": False,
+            },
+            {"type": "string", "description": "可引用已登记的区域名。"},
+        ]
+        schema["description"] += " 以图片正常显示的方向量取坐标。需要明确单位时，用带 coordinate_space 的坐标对象。"
+    if tool == "image_edit" and field.name == "image":
+        schema["description"] += " 使用已登记的图片 ID、$current_image 或允许目录中的本地文件。"
     if field.allowed_values:
         schema["enum"] = list(field.allowed_values)
     if field.minimum is not None:

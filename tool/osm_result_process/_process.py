@@ -22,6 +22,7 @@ from shapely.ops import transform as shapely_transform
 from shapely.ops import unary_union
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.runtime.file_io import retry_file_busy
 from tool.runtime.result_store import resolve_result, store_result
 
 _OP_FILTER = "filter"
@@ -930,11 +931,11 @@ def _write_export_artifact(
     temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     data = payload.encode("utf-8")
     try:
-        with temp.open("xb") as handle:
+        with retry_file_busy(temp.open, "xb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        retry_file_busy(os.replace, temp, path)
     finally:
         temp.unlink(missing_ok=True)
     return path.resolve()

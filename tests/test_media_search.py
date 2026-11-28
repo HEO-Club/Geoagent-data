@@ -660,6 +660,27 @@ def test_rate_limit_is_retried_then_succeeds(monkeypatch: Any) -> None:
     assert observation.result["results"] == []
 
 
+def test_body_disconnect_retries_commons_but_preserves_youtube_quota(monkeypatch):
+    from http.client import IncompleteRead
+    from unittest.mock import Mock
+    import pytest
+
+    monkeypatch.setattr(search_mod.time, "sleep", lambda seconds: None)
+    for metered in (False, True):
+        broken = BytesIO()
+        broken.read = Mock(side_effect=IncompleteRead(b"part"))
+        opener = Mock(side_effect=[broken, BytesIO(b'{"results":[]}')])
+        monkeypatch.setattr(search_mod.urllib.request, "urlopen", opener)
+        args = dict(headers={}, timeout_sec=5, error_prefix="test", metered=metered)
+        if metered:
+            with pytest.raises(search_mod.EngineUnavailableError) as error:
+                search_mod._http_json("https://media.example", **args)
+            assert error.value.error_code == "remote_disconnected" and opener.call_count == 1
+        else:
+            assert search_mod._http_json("https://media.example", **args) == {"results": []}
+            assert opener.call_count == 2
+
+
 def test_http_client_error_is_not_retried(monkeypatch: Any) -> None:
     attempts = {"count": 0}
 

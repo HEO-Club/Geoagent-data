@@ -63,7 +63,12 @@
                   "item_type": null,
                   "minimum": null,
                   "maximum": null,
-                  "example": [12, 40, 180, 160]
+                  "example": [
+                    12,
+                    40,
+                    180,
+                    160
+                  ]
                 },
                 {
                   "name": "adjustments",
@@ -170,7 +175,12 @@
                   "item_type": null,
                   "minimum": null,
                   "maximum": null,
-                  "example": [12, 40, 180, 160]
+                  "example": [
+                    12,
+                    40,
+                    180,
+                    160
+                  ]
                 },
                 {
                   "name": "padding",
@@ -295,7 +305,12 @@
                   "item_type": null,
                   "minimum": null,
                   "maximum": null,
-                  "example": [12, 40, 180, 160]
+                  "example": [
+                    12,
+                    40,
+                    180,
+                    160
+                  ]
                 },
                 {
                   "name": "scale",
@@ -957,7 +972,7 @@
     {
       "canonical": {
         "name": "reverse_image_search",
-        "description": "提交整图或裁剪图进行相似图片检索。只使用 SerpAPI Google Lens，不选择其他搜图引擎。",
+        "description": "提交整图或裁剪图进行相似图片检索。检索后端由部署配置选择。",
         "executor": "reverse_image_search_engine",
         "usage": "仅在需要访问该真实执行器并获得新证据时调用；先选择 operation，再按其 input_schema 填 inputs。缺少执行级参数时按 acquisition_hint 获取，不得编造坐标、文件、会话或前置结果。",
         "operations": [
@@ -966,7 +981,7 @@
             "description": "提交图片并返回相似图片或来源页面",
             "aliases": [],
             "input_schema": {
-              "description": "提交完整图片到 SerpAPI Google Lens。不选择其他搜图引擎。",
+              "description": "提交完整图片进行相似图搜索。",
               "fields": [
                 {
                   "name": "image",
@@ -1024,7 +1039,7 @@
             "description": "提交指定裁剪区域进行局部反向搜索",
             "aliases": [],
             "input_schema": {
-              "description": "提交指定裁剪区域到 SerpAPI Google Lens。不选择其他搜图引擎。",
+              "description": "提交指定裁剪区域进行相似图搜索。",
               "fields": [
                 {
                   "name": "image",
@@ -1650,7 +1665,7 @@
                   "type": "string",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "前一步搜索结果 ID。",
+                  "description": "本次会话中网页搜索返回的结果 ID。",
                   "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 result_id；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
@@ -1678,6 +1693,22 @@
                     "抽取项",
                     "字段"
                   ],
+                  "allowed_values": [],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": null
+                },
+                {
+                  "name": "fallback_for",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "补读同一线索的独立公开来源时，传原页回执中的 read_ref，并用 result_id 指定另一来源。每个原页最多补读一次。",
+                  "acquisition_hint": "仅在原页回执建议换来源时使用其 read_ref 原值。优先从已有搜索结果选择相关 HTML 正文。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
                   "allowed_values": [],
                   "item_type": null,
                   "minimum": null,
@@ -2215,17 +2246,53 @@
     {
       "canonical": {
         "name": "poi_search",
-        "description": "按名称关键词或高德类型码搜索兴趣点，或浏览已有候选。桥梁、河流、道路等地物用 osm_query。",
+        "description": "按名称、类别或周边范围查询兴趣点。地点搜索默认中国大陆先用高德，海外直接用 Overpass。高德连续两次暂时性故障后自动改用 Overpass。可传 country_code、bbox 或中心点与半径限定范围。桥梁、河流、道路等地物用 osm_query。",
         "executor": "map_poi_service",
         "usage": "仅在需要访问该真实执行器并获得新证据时调用；先选择 operation，再按其 input_schema 填 inputs。缺少执行级参数时按 acquisition_hint 获取，不得编造坐标、文件、会话或前置结果。",
         "operations": [
           {
             "name": "poi_search",
-            "description": "按兴趣点名称或高德类型码、在区域内搜索",
+            "description": "按名称、类别和区域搜索兴趣点",
             "aliases": [],
             "input_schema": {
-              "description": "按名称关键词或高德 POI 类型码搜索兴趣点；结果是候选，不是最终地点。不按 OSM 标签检索地物，桥梁、河流、道路用 osm_query。",
+              "description": "按名称或周边范围查找候选兴趣点。海外名称查询可用 country_code 或 provider=overpass 选源；已有范围时传 bbox 或中心点与半径。桥梁、河流、道路等地物用 osm_query。",
               "fields": [
+                {
+                  "name": "provider",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "POI 数据源。auto 按 country_code 或坐标选源，中国大陆用高德，海外用 Overpass；缺少地域信息时读取 POI_DEFAULT_PROVIDER 或沿用运行环境默认值。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
+                  "allowed_values": [
+                    "auto",
+                    "amap",
+                    "overpass"
+                  ],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": null
+                },
+                {
+                  "name": "country_code",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "目标国家或地区的两位代码，例如 CN、JP、HK。用于名称查询时自动选源。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
+                  "allowed_values": [],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": "JP"
+                },
                 {
                   "name": "area",
                   "type": "location",
@@ -2263,8 +2330,8 @@
                   "type": "string_or_array",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "兴趣点名称关键词，按名称匹配。不是地物类型；桥梁、河流、道路、山、塔等地理特征用 osm_query。",
-                  "acquisition_hint": "从本步 purpose/Thought 中提取明确兴趣点名称，不得把地物类型写成检索词。",
+                  "description": "按名称检索兴趣点，如东京塔。按地物类型找桥梁、河流、道路等时用 osm_query。",
+                  "acquisition_hint": "从本步 purpose/Thought 中提取明确检索对象和约束，不得只写“查询一下”。",
                   "context_sources": [],
                   "context_default": null,
                   "aliases": [
@@ -2284,7 +2351,7 @@
                   "item_type": null,
                   "minimum": null,
                   "maximum": null,
-                  "example": "梅林大桥"
+                  "example": "Tokyo Tower"
                 },
                 {
                   "name": "bbox",
@@ -2310,7 +2377,7 @@
                   "type": "location",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "WGS84 中心坐标 [lat,lon]，与 radius_m 配合。",
+                  "description": "WGS84 中心点用 {lat,lon} 或数值数组 [lat,lon]（纬度、经度），可配 radius_m。地名传 area。",
                   "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 center；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
@@ -2329,7 +2396,7 @@
                   "type": "string_or_array",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "高德 POI 类型码，原样作为 types 提交。不映射 OSM 标签，不能把「桥梁」「河流」写成地物检索。",
+                  "description": "Overpass 支持已知兴趣点类别（如 cafe、museum）；高德使用 POI 类型码。地物标签请用 osm_query。",
                   "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 categories；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
@@ -2350,7 +2417,7 @@
                   "required": false,
                   "requirement_level": "optional",
                   "description": "本 operation 不读取该字段，不能当作 OSM tag。对已有候选做名称、分页或详情筛选时使用 browse。",
-                  "acquisition_hint": "poi_search 不使用 filters；需要筛选已有候选时改调用 browse。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 filters；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
                   "aliases": [
@@ -2424,7 +2491,9 @@
                 [
                   "area",
                   "query",
-                  "categories"
+                  "categories",
+                  "center",
+                  "bbox"
                 ]
               ],
               "mutually_exclusive": [],
@@ -2434,14 +2503,50 @@
           },
           {
             "name": "browse",
-            "description": "在已有候选上分页、按名称筛选或展开详情；没有已有结果时按区域重新检索兴趣点",
+            "description": "在指定区域内浏览地图并返回候选要素",
             "aliases": [
               "search",
               "query"
             ],
             "input_schema": {
-              "description": "浏览已有兴趣点候选，或在明确区域内按名称重新检索。不按 OSM 标签检索地物；桥梁、河流、道路用 osm_query。",
+              "description": "浏览已有兴趣点候选，或在明确区域内按名称或类别重新检索。桥梁、河流、道路用 osm_query。",
               "fields": [
+                {
+                  "name": "provider",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "POI 数据源。auto 按 country_code 或坐标选源，中国大陆用高德，海外用 Overpass；缺少地域信息时读取 POI_DEFAULT_PROVIDER 或沿用运行环境默认值。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
+                  "allowed_values": [
+                    "auto",
+                    "amap",
+                    "overpass"
+                  ],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": null
+                },
+                {
+                  "name": "country_code",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "目标国家或地区的两位代码，例如 CN、JP、HK。用于名称查询时自动选源。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
+                  "allowed_values": [],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": "JP"
+                },
                 {
                   "name": "area",
                   "type": "location",
@@ -2498,7 +2603,7 @@
                   "type": "location",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "WGS84 中心坐标 [lat,lon]，与 radius_m 配合。",
+                  "description": "WGS84 中心点用 {lat,lon} 或数值数组 [lat,lon]（纬度、经度），可配 radius_m。地名传 area。",
                   "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 center；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
@@ -2517,8 +2622,8 @@
                   "type": "string_or_array",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "兴趣点名称关键词，按名称匹配。不是地物类型；桥梁、河流、道路、山、塔等地理特征用 osm_query。",
-                  "acquisition_hint": "从本步 purpose/Thought 中提取明确兴趣点名称，不得把地物类型写成检索词。",
+                  "description": "按名称检索兴趣点，如东京塔。按地物类型找桥梁、河流、道路等时用 osm_query。",
+                  "acquisition_hint": "从本步 purpose/Thought 中提取明确检索对象和约束，不得只写“查询一下”。",
                   "context_sources": [],
                   "context_default": null,
                   "aliases": [
@@ -2538,15 +2643,15 @@
                   "item_type": null,
                   "minimum": null,
                   "maximum": null,
-                  "example": "梅林大桥"
+                  "example": "Tokyo Tower"
                 },
                 {
                   "name": "categories",
                   "type": "string_or_array",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "本 operation 不读取该字段。类别筛选写在 filters.category，不映射 OSM 标签。",
-                  "acquisition_hint": "browse 不使用 categories；需要按类别筛选已有候选时写入 filters.category。",
+                  "description": "重新检索时使用 Overpass 兴趣点类别或高德类型码。筛选已有候选时用 filters.category。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 categories；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
                   "aliases": [
@@ -2566,7 +2671,7 @@
                   "required": false,
                   "requirement_level": "optional",
                   "description": "对已有候选做本地筛选，可用 name、category、page、offset、poi_id 或 expand。不是 OSM tag。",
-                  "acquisition_hint": "只填写已有候选上的名称、类别、分页或详情条件，不得编造 OSM 标签。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 filters；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
                   "aliases": [
@@ -2665,7 +2770,8 @@
             "description": "执行器实际返回；不得写入假设、计划或模型自行补全的数据"
           }
         ],
-        "is_terminal": false
+        "is_terminal": false,
+        "available": true
       },
       "variants": [
         "map_lookup",
@@ -2806,6 +2912,44 @@
                   "minimum": 1.0,
                   "maximum": 10.0,
                   "example": 5
+                },
+                {
+                  "name": "country_code",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "目标国家或地区的两位代码，用于海外选源。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
+                  "allowed_values": [],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": "KH"
+                },
+                {
+                  "name": "provider",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "默认配置下，auto 对明确的中国大陆地点使用高德，对海外地点和地区不明的地名使用 OpenCage。可用 country_code 或 area 消除同名歧义，global 显式使用 OpenCage。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
+                  "allowed_values": [
+                    "auto",
+                    "global",
+                    "amap",
+                    "nominatim",
+                    "serpapi_maps"
+                  ],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": null
                 }
               ],
               "required_any": [],
@@ -4645,26 +4789,26 @@
     {
       "canonical": {
         "name": "streetview_query",
-        "description": "打开、导航、切换或截取街景会话。open 可写地名，由本工具内部 geocode，不必拆成两步。",
+        "description": "打开、导航、切换或截取街景会话。open 可用坐标或地名，支持海外地名解析。",
         "executor": "streetview_service",
         "usage": "仅在需要访问该真实执行器并获得新证据时调用；先选择 operation，再按其 input_schema 填 inputs。缺少执行级参数时按 acquisition_hint 获取，不得编造坐标、文件、会话或前置结果。",
         "operations": [
           {
             "name": "open",
-            "description": "打开指定地点或候选点的街景",
+            "description": "打开指定坐标或地名附近的街景",
             "aliases": [
               "retrieve",
               "query"
             ],
             "input_schema": {
-              "description": "打开指定地点或坐标的街景。纯地名由本工具内部先 geocode，没有坐标再按名称查 POI。",
+              "description": "按 WGS84 坐标查找附近全景。传地名时先解析地点；海外地名可用 country_code 提示 Google Places。",
               "fields": [
                 {
                   "name": "area",
                   "type": "location",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "打开地点：可为标准地名、行政区、bbox 或中心点加半径。纯地名由本工具内部 geocode，不必先单独调用 geocode。",
+                  "description": "可传完整地名、WGS84 bbox [west,south,east,north] 或 {lat,lon,radius_m}。中心点对象可省略半径。",
                   "acquisition_hint": "从 Thought、working_scope 或前一步结果提取地点名、bbox 或坐标；来源没有时不得编造。",
                   "context_sources": [
                     "active_area"
@@ -4690,14 +4834,14 @@
                   "item_type": null,
                   "minimum": null,
                   "maximum": null,
-                  "example": "江西赣州市赣县区梅林大桥附近"
+                  "example": "江西赣州市赣县区Tokyo Tower附近"
                 },
                 {
                   "name": "coordinates",
                   "type": "array",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "WGS84 坐标。",
+                  "description": "输入必须是真实坐标。WGS84 数值数组顺序为 [lon,lat]（经度、纬度），前置结果中的 {lat,lon} 对象可直接传给 area。",
                   "acquisition_hint": "引用地图/OSM/地理编码前一步真实返回的坐标，不得由模型编造。",
                   "context_sources": [
                     "previous_coordinates"
@@ -4719,7 +4863,7 @@
                   "type": "string",
                   "required": false,
                   "requirement_level": "optional",
-                  "description": "街景服务提供方。",
+                  "description": "街景服务可选 auto、baidu、google、mapillary。auto 根据坐标在中国大陆选百度，在境外选 Google。",
                   "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
@@ -4732,6 +4876,22 @@
                   "minimum": null,
                   "maximum": null,
                   "example": null
+                },
+                {
+                  "name": "country_code",
+                  "type": "string",
+                  "required": false,
+                  "requirement_level": "optional",
+                  "description": "地名所在国家或地区的两位代码，帮助选择地名解析服务。",
+                  "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+                  "context_sources": [],
+                  "context_default": null,
+                  "aliases": [],
+                  "allowed_values": [],
+                  "item_type": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "example": "JP"
                 }
               ],
               "required_any": [

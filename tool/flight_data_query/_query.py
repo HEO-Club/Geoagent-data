@@ -14,11 +14,14 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from datetime import time as dt_time
+from http.client import HTTPException
 from typing import Any, Protocol, runtime_checkable
 
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.flight_data_query._transport import read_opensky
 
 _HTTP_ATTEMPTS = 3
 _OP_SEARCH = "search"
@@ -92,9 +95,11 @@ class FlightInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实航迹服务未配置、被闸门拒绝、超 REST 权限或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable", *,
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -330,7 +335,7 @@ def _execute(
     except FlightInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, exc.diagnostics)
 
 def _run_search(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observation:
     selector = _parse_selector(inputs, ctx, require_any=True)
@@ -1231,8 +1236,8 @@ def _strip_forbidden(value: Any) -> Any:
         return [_strip_forbidden(item) for item in value]
     return value
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)
 
 def _env_value(name: str, default: str) -> str:
     raw = os.environ.get(name, "").strip()
@@ -1292,41 +1297,22 @@ def _http_bytes(
     error_prefix: str,
     empty_on_404: str | None = None,
 ) -> bytes:
-    """GET。连接中断或超时再试两次；HTTP 状态错误立即失败。"""
+    """按原预算重试 GET，交由业务层解释 HTTP 状态。"""
 
-    last_transport: Exception | None = None
-    for attempt in range(_HTTP_ATTEMPTS):
-        request = urllib.request.Request(url, method="GET")
-        for key, value in headers.items():
-            request.add_header(key, value)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-                return bytes(response.read())
-        except urllib.error.HTTPError as exc:
-            if empty_on_404 is not None and exc.code == 404:
-                return b""
-            detail = exc.read()[:200] if exc.fp else b""
-            text = detail.decode("utf-8", errors="replace")
-            raise EngineUnavailableError(
-                f"{error_prefix} HTTP {exc.code}: {text}",
-                _provider_http_error_code(exc.code),
-            ) from exc
-        except urllib.error.URLError as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise EngineUnavailableError(
-                    f"{error_prefix} 网络失败: {exc.reason}",
-                    "network_error",
-                ) from exc
-        except TimeoutError as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise EngineUnavailableError(f"{error_prefix} 超时: {exc}", "timeout") from exc
-        except OSError as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}", "network_error") from exc
-    raise EngineUnavailableError(f"{error_prefix} 网络失败: {last_transport}", "network_error")
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    diagnostics: dict[str, Any] = {}
+    try:
+        return read_opensky(request, timeout=timeout_sec, max_attempts=_HTTP_ATTEMPTS,
+                            diagnostics=diagnostics)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if empty_on_404 is not None and exc.code == 404:
+            return b""
+        raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}", _provider_http_error_code(exc.code),
+                                     diagnostics={**diagnostics, "http_status": exc.code}) from exc
+    except (OSError, HTTPException) as exc:
+        code, description = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}：{description}", code, diagnostics=diagnostics) from exc
 
 def _http_post_form(
     url: str,
@@ -1338,28 +1324,22 @@ def _http_post_form(
 ) -> Any:
     encoded = urllib.parse.urlencode(data).encode("utf-8")
     request = urllib.request.Request(url, data=encoded, method="POST")
+    diagnostics: dict[str, Any] = {}
     request.add_header("Content-Type", "application/x-www-form-urlencoded")
     for key, value in headers.items():
         request.add_header(key, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            raw = bytes(response.read())
+        raw = read_opensky(request, timeout=timeout_sec, max_attempts=2, diagnostics=diagnostics)
     except urllib.error.HTTPError as exc:
-        detail = exc.read()[:200] if exc.fp else b""
-        text = detail.decode("utf-8", errors="replace")
+        exc.close()
         raise EngineUnavailableError(
-            f"{error_prefix} HTTP {exc.code}: {text}",
+            f"{error_prefix} HTTP {exc.code}",
             _provider_http_error_code(exc.code),
+            diagnostics={**diagnostics, "http_status": exc.code},
         ) from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(
-            f"{error_prefix} 网络失败: {exc.reason}",
-            "network_error",
-        ) from exc
-    except TimeoutError as exc:
-        raise EngineUnavailableError(f"{error_prefix} 超时: {exc}", "timeout") from exc
-    except OSError as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}", "network_error") from exc
+    except (OSError, HTTPException) as exc:
+        code, description = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}：{description}", code, diagnostics=diagnostics) from exc
     try:
         return json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:

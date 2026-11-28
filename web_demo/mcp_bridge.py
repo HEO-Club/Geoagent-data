@@ -31,16 +31,6 @@ def presentation_specs(specs):
             schema = deepcopy(spec.input_schema)
             schema['properties']['area']['description'] += ' 推荐明确传 {"bbox":[west,south,east,north]}（经度在前）；或 {"lat":数值,"lon":数值,"radius_m":数值}。查看街道请用有依据的候选附近约300至1000米范围，不要用全国底图核验街道。'
             spec = replace(spec, input_schema=schema)
-        if spec.tool == "image_edit" and "region" in spec.input_schema.get("properties", {}):
-            schema = deepcopy(spec.input_schema)
-            region = schema["properties"]["region"]
-            region["anyOf"] = [
-                {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4},
-                {"type": "object", "properties": {key: {"type": "number"} for key in ["x1", "y1", "x2", "y2"]}, "required": ["x1", "y1", "x2", "y2"], "additionalProperties": False},
-                {"type": "string", "description": "仅限已登记区域名，不得使用画面描述或坐标字符串"},
-            ]
-            region["description"] += " 优先直接传数值数组 [x1,y1,x2,y2]，不要使用 left/top/width/height 等自创字段。"
-            spec = replace(spec, input_schema=schema)
         if name == "distance_bearing_calculator__distance":
             schema = deepcopy(spec.input_schema)
             points = schema["properties"]["points"]

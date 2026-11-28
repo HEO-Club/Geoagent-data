@@ -12,8 +12,8 @@ from typing import Any
 
 from pipeline.schemas.tools import ToolForest
 from pipeline.stage3_normalize_format.trees import load_forest
-from tool._call_control import current_call
 from tool.contract import Observation, RuntimeContext
+from tool._call_control import OVERPASS_ATTEMPT_LIMIT, current_call
 from tool.mcp.catalog import (
     DEFAULT_CATALOG_PATH,
     PURPOSE_FIELD,
@@ -86,7 +86,10 @@ class McpSession:
 
         return list(self.specs.values())
 
-    def call(self, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+    def call(
+        self, name: str, arguments: dict[str, Any] | None, *,
+        before_publish: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         """执行一次 MCP 工具调用，始终返回结构化 JSON 对象。"""
 
         args = dict(arguments or {})
@@ -119,7 +122,8 @@ class McpSession:
         if path_error is not None:
             return _failure(path_error, "path_not_allowed")
 
-        next_step = self.step_index + 1
+        control = current_call.get()
+        next_step = control.step_number if control and control.step_number is not None else self.step_index + 1
         try:
             resolved = resolve_inputs(
                 inputs,
@@ -135,6 +139,12 @@ class McpSession:
                 "credential_in_resolved_inputs",
             )
 
+        if control and name == "osm_query__query":
+            from tool.osm_query._query import is_road_query
+
+            control.retry_on_timeout = is_road_query(resolved.value)
+        if control and (stopped := control.stop_reason()):
+            return _failure(*stopped, diagnostics=control.transport_diagnostics(timed_out=stopped[1] == "timeout"))
         self.step_index = next_step
         dispatcher = self.dispatcher
         if dispatcher is None:
@@ -148,17 +158,22 @@ class McpSession:
                 ctx=self.ctx,
             )
         except Exception as exc:  # noqa: BLE001 - MCP 不得因执行器异常断开连接
+            if control and (stopped := control.stop_reason()):
+                return _failure(*stopped, diagnostics=control.transport_diagnostics(timed_out=stopped[1] == "timeout"))
             return _failure(
                 f"{type(exc).__name__}: {exc}",
                 "executor_exception",
             )
 
-        control = current_call.get() if name == "video_frame_extract__frame_retrieve" else None
-        if control:
-            if stopped := control.stop_reason():
-                observation = Observation(ok=False, error=stopped[0], error_code=stopped[1])
-            observation.diagnostics = control.retry_diagnostics(observation.diagnostics)
+        if control and (stopped := control.stop_reason()):
+            return _failure(*stopped, diagnostics=control.transport_diagnostics(timed_out=stopped[1] == "timeout"))
         payload = observation_payload(observation)
+        if payload["ok"] and before_publish is not None:
+            before_publish(payload)
+            if control and (stopped := control.stop_reason()):
+                return _failure(*stopped, diagnostics=control.transport_diagnostics(timed_out=stopped[1] == "timeout"))
+        if control and (diagnostics := control.transport_diagnostics(payload.get("diagnostics") or {})):
+            payload["diagnostics"] = _public_diagnostics(diagnostics)
         if payload["ok"] and isinstance(observation.result, dict):
             _update_context_after_success(
                 ctx=self.ctx,
@@ -216,7 +231,7 @@ def observation_payload(observation: Observation) -> dict[str, Any]:
                 if isinstance(observation.session, str)
                 else observation.session
             ),
-            "error": observation.error,
+            "error": redact_credentials(observation.error),
             "error_code": observation.error_code,
             **({"diagnostics": diagnostics} if diagnostics else {}),
         }
@@ -227,15 +242,30 @@ def _diagnostic_fields(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
     fields = {}
-    for key in ("stage", "transport_stage", "error_code"):
+    for key, choices in (
+        ("source_role", ("primary", "alternate")),
+        ("body_status", ("delivered", "unavailable", "not_requested")),
+        ("next_action", ("try_alternate_html", "stop")),
+        ("fallback_from", ("amap",)),
+        ("retry_transport", ("system_curl",)),
+    ):
+        if value.get(key) in choices:
+            fields[key] = value[key]
+    for key in ("read_ref", "fallback_for"):
+        if isinstance(value.get(key), str) and re.fullmatch(r"page_[0-9a-f]{32}", value[key]):
+            fields[key] = value[key]
+    for key in ("provider", "stage", "transport_stage", "provider_code", "error_code", "fallback_error_code"):
         token = value.get(key)
-        if isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,47}", token):
+        if isinstance(token, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}", token):
             if not contains_credential_fields(token):
                 fields[key] = token
-    if value.get("retry_transport") == "system_curl":
-        fields["retry_transport"] = "system_curl"
+    if value.get("dns_address_class") in ("mixed_public_nonpublic", "non_public"):
+        fields["dns_address_class"] = value["dns_address_class"]
+    layer = value.get("layer")
+    if layer in ("roads", "terrain", "hydrology", "administrative", "historical_map"):
+        fields["layer"] = layer
     host = value.get("endpoint_host")
-    if isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host):
+    if isinstance(host, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}", host):
         if not contains_credential_fields(host):
             fields["endpoint_host"] = host
     status = value.get("http_status")
@@ -244,9 +274,13 @@ def _diagnostic_fields(value: Any) -> dict[str, Any]:
     duration = value.get("duration_sec")
     if type(duration) in (int, float) and 0 < duration < float("inf"):
         fields["duration_sec"] = duration
-    count = value.get("retry_count")
-    if type(count) is int and count >= 0:
-        fields["retry_count"] = count
+    if value.get("outcome") in ("success", "error"):
+        fields["outcome"] = value["outcome"]
+    for key in ("retry_count", "excerpt_chars", "call_retry_count", "endpoint_attempt_count",
+                "amap_attempt_count", "call_attempt", "query_index", "mirror_round", "elapsed_ms"):
+        count = value.get(key)
+        if type(count) is int and count >= 0:
+            fields[key] = count
     return fields
 
 
@@ -254,7 +288,8 @@ def _public_diagnostics(value: Any) -> dict[str, Any]:
     fields = _diagnostic_fields(value)
     attempts = value.get("attempts") if isinstance(value, dict) else None
     if isinstance(attempts, list):
-        cleaned = [entry for item in attempts[:8] if (entry := _diagnostic_fields(item))]
+        bounded = attempts[-OVERPASS_ATTEMPT_LIMIT:] if "endpoint_attempt_count" in fields else attempts[:8]
+        cleaned = [entry for attempt in bounded if (entry := _diagnostic_fields(attempt))]
         if cleaned:
             fields["attempts"] = cleaned
     return fields
@@ -397,7 +432,8 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def _failure(message: str, error_code: str) -> dict[str, Any]:
+def _failure(message: str, error_code: str, *, diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
+    public = _public_diagnostics(diagnostics)
     return {
         "ok": False,
         "result": None,
@@ -405,6 +441,7 @@ def _failure(message: str, error_code: str) -> dict[str, Any]:
         "session": None,
         "error": message,
         "error_code": error_code,
+        **({"diagnostics": public} if public else {}),
     }
 
 

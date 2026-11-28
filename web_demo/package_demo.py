@@ -9,6 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def package(destination: Path) -> int:
     files = [ROOT / "requirements.txt", ROOT / "canonical_tool_catalog_v2.json", ROOT / "canonical_tool_catalog.json", ROOT / ".env.example"]
+    files.append(ROOT / "tool" / "mainland_china.geojson")
+    files.append(ROOT / "tool" / "geocode" / "mainland_admin_names.json")
+    files.append(ROOT / "tool" / "osm_query" / "overpass_regions.geojson")
     for folder in ["tool", "pipeline"]:
         files.extend(p for p in (ROOT / folder).rglob("*.py") if "__pycache__" not in p.parts)
     for p in (ROOT / "web_demo").rglob("*"):

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -10,6 +12,7 @@ import pytest
 from PIL import Image
 
 from tool.runtime import FilesystemImageStore, FilesystemResultStore
+from tool.runtime.file_io import retry_file_busy
 
 
 def test_filesystem_result_store_persists_and_reopens(tmp_path: Path) -> None:
@@ -66,6 +69,21 @@ def test_filesystem_result_store_concurrent_ids_are_unique(tmp_path: Path) -> No
     assert len(store.list_ids()) == 32
 
 
+def test_result_read_recovers_from_temporary_lock(tmp_path, monkeypatch):
+    store = FilesystemResultStore(tmp_path)
+    ref = store.put("sample", {"value": 42})
+    read_text = Path.read_text
+    calls = []
+    def busy_once(path, *args, **kwargs):
+        calls.append(path)
+        if len(calls) == 1:
+            raise OSError(errno.EAGAIN, "simulated busy input")
+        return read_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", busy_once)
+    assert store.get(ref) == {"value": 42}
+    assert calls == [tmp_path / f"{ref}.json"] * 2
+
+
 def test_filesystem_image_store_restores_derived_ids(tmp_path: Path) -> None:
     root = tmp_path / "images"
     image = Image.new("RGB", (4, 4), (1, 2, 3))
@@ -77,6 +95,68 @@ def test_filesystem_image_store_restores_derived_ids(tmp_path: Path) -> None:
     assert reopened.resolve(first_id).is_file()
     second_id = reopened.put(image, source_id=first_id, suffix="png")
     assert second_id == "img_0002"
+
+
+@pytest.mark.parametrize("kind,expected", [("win32", 2), ("win33", 2), ("busy", 2),
+                                          ("again", 2), ("permission", 1), ("missing", 1)])
+def test_only_file_contention_is_retried_at_most_once(monkeypatch, kind, expected):
+    from tool.runtime import file_io
+    monkeypatch.setattr(file_io, "_RETRY_DELAY_SEC", 0)
+    error = OSError({"busy": errno.EBUSY, "again": errno.EAGAIN, "missing": errno.ENOENT}.get(kind, errno.EACCES),
+                    "test file operation")
+    if kind.startswith("win"):
+        error.winerror = int(kind[3:])
+    calls = []
+    def failed():
+        calls.append(1)
+        raise error
+    with pytest.raises(OSError) as raised:
+        retry_file_busy(failed)
+    assert raised.value is error and len(calls) == expected
+
+
+def test_image_publish_retries_rename_with_only_one_image_encoding(tmp_path, monkeypatch):
+    image = Image.new("RGB", (8, 6), color="blue")
+    store = FilesystemImageStore(tmp_path)
+    replace = os.replace
+    save = image.save
+    renames, writes = [], []
+    def busy_once(src, dest):
+        renames.append((src, dest))
+        if len(renames) == 1:
+            raise OSError(errno.EBUSY, "simulated busy destination")
+        return replace(src, dest)
+    def counted_save(*args, **kwargs):
+        writes.append(1)
+        return save(*args, **kwargs)
+    monkeypatch.setattr(os, "replace", busy_once)
+    monkeypatch.setattr(image, "save", counted_save)
+    ref = store.put(image, source_id="fixture", suffix="png")
+    assert len(renames) == 2 and renames[0] == renames[1] and writes == [1]
+    assert list(tmp_path.iterdir()) == [store.resolve(ref)]
+    with Image.open(store.resolve(ref)) as pixels:
+        assert pixels.getpixel((0, 0)) == (0, 0, 255)
+
+
+@pytest.mark.parametrize("stop", ["cancel", "deadline"])
+def test_cancelled_file_retry_does_not_attempt_again(stop):
+    from tool._call_control import CallControl, current_call
+    control = CallControl()
+    calls = []
+    def failed():
+        calls.append(1)
+        if stop == "cancel":
+            control.cancelled.set()
+        else:
+            control.deadline = 0
+        raise OSError(errno.EBUSY, "simulated contention")
+    token = current_call.set(control)
+    try:
+        with pytest.raises(InterruptedError if stop == "cancel" else TimeoutError):
+            retry_file_busy(failed)
+    finally:
+        current_call.reset(token)
+    assert calls == [1]
 
 
 def test_filesystem_image_store_delete_removes_file(tmp_path: Path) -> None:

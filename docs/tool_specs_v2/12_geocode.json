@@ -132,6 +132,44 @@
                 "minimum": 1.0,
                 "maximum": 10.0,
                 "example": 5
+              },
+              {
+                "name": "country_code",
+                "type": "string",
+                "required": false,
+                "requirement_level": "optional",
+                "description": "目标国家或地区的两位代码，用于海外选源。",
+                "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+                "context_sources": [],
+                "context_default": null,
+                "aliases": [],
+                "allowed_values": [],
+                "item_type": null,
+                "minimum": null,
+                "maximum": null,
+                "example": "KH"
+              },
+              {
+                "name": "provider",
+                "type": "string",
+                "required": false,
+                "requirement_level": "optional",
+                "description": "默认配置下，auto 对明确的中国大陆地点使用高德，对海外地点和地区不明的地名使用 OpenCage。可用 country_code 或 area 消除同名歧义，global 显式使用 OpenCage。",
+                "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
+                "context_sources": [],
+                "context_default": null,
+                "aliases": [],
+                "allowed_values": [
+                  "auto",
+                  "global",
+                  "amap",
+                  "nominatim",
+                  "serpapi_maps"
+                ],
+                "item_type": null,
+                "minimum": null,
+                "maximum": null,
+                "example": null
               }
             ],
             "required_any": [],
@@ -295,6 +333,44 @@
           "limit"
         ],
         "validation_note": "可选字段缺失不应自动判为不可执行。"
+      },
+      {
+        "name": "country_code",
+        "type": "string",
+        "required": false,
+        "requirement_level": "optional",
+        "purpose": "目标国家或地区的两位代码，用于海外选源。",
+        "how_to_obtain": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+        "context_sources": [],
+        "context_default": null,
+        "allowed_values": [],
+        "minimum": null,
+        "maximum": null,
+        "example": "KH",
+        "aliases": [],
+        "validation_note": "可选字段缺失不应自动判为不可执行。"
+      },
+      {
+        "name": "provider",
+        "type": "string",
+        "required": false,
+        "requirement_level": "optional",
+        "purpose": "默认配置下，auto 对明确的中国大陆地点使用高德，对海外地点和地区不明的地名使用 OpenCage。可用 country_code 或 area 消除同名歧义，global 显式使用 OpenCage。",
+        "how_to_obtain": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
+        "context_sources": [],
+        "context_default": null,
+        "allowed_values": [
+          "auto",
+          "global",
+          "amap",
+          "nominatim",
+          "serpapi_maps"
+        ],
+        "minimum": null,
+        "maximum": null,
+        "example": null,
+        "aliases": [],
+        "validation_note": "可选字段缺失不应自动判为不可执行。"
       }
     ]
   },
@@ -310,25 +386,41 @@
         "license_note": "使用前核对软件与数据许可。"
       },
       {
+        "name": "OpenCage",
+        "kind": "external_api",
+        "role": "默认海外地名、地址与坐标互转",
+        "official_url": "https://opencagedata.com/api",
+        "authentication": "OPENCAGE_API_KEY",
+        "license_note": "使用前核对软件与数据许可。"
+      },
+      {
         "name": "Nominatim",
         "kind": "self_host_or_public_limited",
-        "role": "OSM 地名搜索与逆地理编码",
+        "role": "可显式选择的 OSM 正查和逆查",
         "official_url": "https://nominatim.org/release-docs/latest/api/Overview/",
         "authentication": "无",
+        "license_note": "使用前核对软件与数据许可。"
+      },
+      {
+        "name": "SerpAPI Google Maps",
+        "kind": "external_api",
+        "role": "可显式选择的全球地名正查",
+        "official_url": "https://serpapi.com/google-maps-api",
+        "authentication": "与 SerpAPI 网页搜索共用账户额度",
         "license_note": "使用前核对软件与数据许可。"
       }
     ],
     "execution_flow": [
       "按 direction 选择正向/逆向",
-      "限制 area 并返回多个候选",
-      "记录匹配层级、坐标系和 provider"
+      "按 provider、country_code 或地理范围选源",
+      "记录候选、匹配层级、坐标系和 provider"
     ],
     "limitations": [
+      "OpenCage 免费试用每天 2500 次、每秒 1 次，仅供测试",
       "公共 Nominatim 绝对上限 1 req/s 且禁止重批量",
-      "地名中心点不等于精确目标",
-      "跑批优先自建或商业服务"
+      "地名中心点不等于精确目标"
     ],
-    "mcp_strategy": "统一 geocode executor；公共 Nominatim 不允许并发压测。"
+    "mcp_strategy": "统一 geocode executor，默认国内走高德，海外走 OpenCage。"
   },
   "recommended_executor_contract": {
     "required_result_fields": [

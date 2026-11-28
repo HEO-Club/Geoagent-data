@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import json
+from http.client import HTTPConnection, HTTPSConnection, RemoteDisconnected
 from io import BytesIO
 from pathlib import Path
+from ssl import SSLContext, SSLEOFError
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
+from urllib.error import HTTPError, URLError
 
+import pytest
 from PIL import Image
 
 from tool import execute
+from tool._call_control import CallControl, current_call
 from tool.contract import Observation, RuntimeContext
 from tool.reverse_image_search import _search as search_mod
 
@@ -342,6 +350,165 @@ class _FakeHttpResponse:
         return None
 
 
+def test_baidu_qianfan_crop_uses_seed_image_and_returns_source_pages(tmp_path, monkeypatch):
+    def fake_open(_opener, request, *, timeout):
+        assert request.full_url == "https://qianfan.baidubce.com/v2/tools/image_similar_info"
+        assert request.get_method() == "POST"
+        assert request.get_header("Authorization") == "Bearer synthetic-baidu-key"
+        assert 0 < timeout <= 30
+        data = json.loads(request.data)
+        assert data["count"] == 50
+        with Image.open(BytesIO(base64.b64decode(data["image"], validate=True))) as image:
+            assert image.format == "JPEG"
+            assert image.size == (10, 10)
+        return _FakeHttpResponse({"code": "0", "result": {"err_code": 0, "res_data": {"res_items": [
+            {"item_cate": "CATE_SAME", "objurl": "https://img.example.cn/exact.jpg",
+             "fromurl": "https://news.example.cn/桥", "title": "桥"},
+            {"item_cate": "CATE_SIMI", "objurl": "https://img.example.cn/similar.jpg",
+             "fromurl": "https://news.example.cn/similar", "title": "相似场景"},
+            {"objurl": "javascript:example", "fromurl": "data:text/html,example"},
+        ]}}})
+
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("REVERSE_IMAGE_SEARCH_PROVIDER", "baidu_qianfan")
+    monkeypatch.setenv("BAIDU_IMAGE_SEARCH_API_KEY", "synthetic-baidu-key")
+    monkeypatch.setenv("BAIDU_IMAGE_SEARCH_TIMEOUT_SEC", "")
+    monkeypatch.setattr(search_mod.urllib.request.OpenerDirector, "open", fake_open)
+    result = execute(
+        "reverse_image_search", "search_crop", purpose="mock Baidu crop",
+        inputs={"image": str(_gradient(tmp_path / "baidu.png")), "region": [10, 4, 20, 14], "top_k": 100},
+        ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path / "crop")}),
+    )
+    assert result.ok, result.error
+    assert result.result["applied"]["engine"] == "baidu_qianfan"
+    assert result.result["applied"]["engines"] == ["baidu_qianfan"]
+    assert result.result["pages"] == [
+        {"url": "https://news.example.cn/%E6%A1%A5", "title": "桥", "image_urls": ["https://img.example.cn/exact.jpg"]},
+        {"url": "https://news.example.cn/similar", "title": "相似场景", "image_urls": ["https://img.example.cn/similar.jpg"]},
+    ]
+    assert [row["match_type"] for row in result.result["matches"]] == ["full", "page", "page", "similar"]
+
+
+@pytest.mark.parametrize(("http_status", "error_code"), [(401, "authentication_failed"), (429, "rate_limited")])
+def test_baidu_qianfan_http_errors_omit_remote_body(tmp_path, monkeypatch, http_status, error_code):
+    calls = []
+
+    def fake_open(_opener, request, *, timeout):
+        calls.append(timeout)
+        raise HTTPError(request.full_url, http_status, "failure", {}, BytesIO(b"reflected-secret"))
+
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("REVERSE_IMAGE_SEARCH_PROVIDER", "baidu_qianfan")
+    monkeypatch.setenv("BAIDU_IMAGE_SEARCH_API_KEY", "synthetic-baidu-key")
+    monkeypatch.setattr(search_mod.urllib.request.OpenerDirector, "open", fake_open)
+    observation = execute("reverse_image_search", "search", purpose="mock Baidu HTTP error",
+                          inputs={"image": str(_gradient(tmp_path / "error.png"))})
+    assert not observation.ok
+    assert observation.error_code == error_code
+    assert str(http_status) in observation.error
+    assert "reflected-secret" not in observation.error
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("disconnect", "error_code"),
+    [(lambda: URLError(SSLEOFError()), "tls_eof"), (RemoteDisconnected, "remote_disconnected")],
+)
+@pytest.mark.parametrize("recovers", [True, False])
+def test_baidu_qianfan_reconnects_once_with_remaining_timeout(tmp_path, monkeypatch, disconnect, error_code, recovers):
+    from tool import _http_retry
+    now = [100.0]
+    waits = []
+    calls = []
+
+    def fake_sleep(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+
+    def fail_handshake(*args, **kwargs):
+        raise disconnect()
+
+    def fake_open(opener, request, *, timeout):
+        calls.append((opener, request, timeout))
+        if len(calls) == 1 or not recovers:
+            now[0] += 5
+            HTTPSConnection("test.invalid").request("POST", "/", body=request.data)
+        return _FakeHttpResponse({"code": "0", "result": {"err_code": 0, "res_data": {"res_items": [
+            {"item_cate": "CATE_SIMI", "objurl": "https://img.example.cn/similar.jpg"},
+        ]}}})
+
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("REVERSE_IMAGE_SEARCH_PROVIDER", "baidu_qianfan")
+    monkeypatch.setenv("BAIDU_IMAGE_SEARCH_API_KEY", "synthetic-baidu-key")
+    monkeypatch.setenv("BAIDU_IMAGE_SEARCH_TIMEOUT_SEC", "30")
+    monkeypatch.setattr(HTTPConnection, "connect", lambda conn: setattr(conn, "sock", Mock()))
+    monkeypatch.setattr(SSLContext, "wrap_socket", fail_handshake)
+    monkeypatch.setattr(_http_retry, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=fake_sleep))
+    monkeypatch.setattr(search_mod.urllib.request.OpenerDirector, "open", fake_open)
+    observation = execute("reverse_image_search", "search", purpose="mock Baidu reconnection",
+                          inputs={"image": str(_gradient(tmp_path / "reconnect.png"))})
+
+    assert waits == [1.0]
+    first, second = calls
+    assert first[0] is not second[0]
+    assert first[1] is not second[1]
+    assert first[1].full_url == second[1].full_url
+    assert first[1].data == second[1].data
+    assert first[2] == 30
+    assert second[2] == 24
+    if recovers:
+        assert observation.ok, observation.error
+        assert observation.result["matches"][0]["image_url"] == "https://img.example.cn/similar.jpg"
+    else:
+        assert not observation.ok
+        assert observation.error_code == error_code
+
+
+def test_baidu_qianfan_cancels_during_reconnect_delay(tmp_path, monkeypatch):
+    control = CallControl()
+    calls = []
+    waits = []
+
+    def fake_open(_opener, request, *, timeout):
+        calls.append(request.full_url)
+        HTTPSConnection("test.invalid").request("POST", "/", body=request.data)
+
+    def cancel_during_wait(seconds):
+        waits.append(seconds)
+        control.cancelled.set()
+        return True
+
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("REVERSE_IMAGE_SEARCH_PROVIDER", "baidu_qianfan")
+    monkeypatch.setenv("BAIDU_IMAGE_SEARCH_API_KEY", "synthetic-baidu-key")
+    monkeypatch.setattr(HTTPConnection, "connect", lambda conn: setattr(conn, "sock", Mock()))
+    monkeypatch.setattr(SSLContext, "wrap_socket", Mock(side_effect=RemoteDisconnected))
+    monkeypatch.setattr(control.cancelled, "wait", cancel_during_wait)
+    monkeypatch.setattr(search_mod.urllib.request.OpenerDirector, "open", fake_open)
+    token = current_call.set(control)
+    try:
+        observation = execute("reverse_image_search", "search", purpose="mock Baidu cancellation",
+                              inputs={"image": str(_gradient(tmp_path / "cancel.png"))})
+    finally:
+        current_call.reset(token)
+
+    assert not observation.ok
+    assert observation.error_code == "cancelled"
+    assert waits == [1.0]
+    assert len(calls) == 1
+
+
+def test_baidu_qianfan_does_not_resubmit_after_response_loss(tmp_path, monkeypatch):
+    response = _FakeHttpResponse({})
+    response.read = Mock(side_effect=RemoteDisconnected())
+    open_request = Mock(return_value=response)
+    monkeypatch.setattr(search_mod.urllib.request.OpenerDirector, "open", open_request)
+    engine = search_mod.BaiduQianfanImageSearchEngine(api_key="test-key", timeout_sec=5)
+    with pytest.raises(search_mod.EngineUnavailableError) as error:
+        engine.search((_gradient(tmp_path / "sample.png")).read_bytes(), top_k=1)
+    assert error.value.error_code == "remote_disconnected" and open_request.call_count == 1
+
+
 def test_serpapi_lens_payload_maps_to_urls_and_labels(tmp_path: Path) -> None:
     lens = {
         "exact_matches": [
@@ -507,7 +674,7 @@ class _FakeBaiduSession:
         return self.payload
 
 
-def test_baidu_and_vision_are_not_selectable(tmp_path: Path, monkeypatch: Any) -> None:
+def test_legacy_baidu_browser_is_not_selectable(tmp_path: Path, monkeypatch: Any) -> None:
     session = _FakeBaiduSession()
     monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
     observation = execute(

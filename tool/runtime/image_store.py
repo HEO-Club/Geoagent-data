@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import re
+import os
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from tool.runtime.file_io import retry_file_busy
 
 if TYPE_CHECKING:
     from PIL.Image import Image as PILImage
@@ -259,4 +262,10 @@ def _save_pil(image: PILImage, path: Path, suffix: str) -> None:
     if fmt == "JPEG":
         save_kwargs["quality"] = 95
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload.save(path, format=fmt, **save_kwargs)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with retry_file_busy(temporary.open, "xb") as handle:
+            payload.save(handle, format=fmt, **save_kwargs)
+        retry_file_busy(os.replace, temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)

@@ -17,7 +17,7 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
   };
   const state = {
     mode: 'live', status: null, statusError: '', checking: false, checkedAt: null,
-    skills: new Set(), skillSignature: '', image: null, imageBusy: false, imageVersion: 0,
+    skills: new Set(), skillSignature: '', images: [], imageBusy: false, imageVersion: 0,
     run: null, loading: false, submitting: false, cancelling: false, epoch: 0,
     source: null, streamConnected: false, syncBusy: false, seen: new Set(), anonymous: new Set(),
     events: [], toolNodes: new Map(), deltaNode: null, history: [], historyVersion: 0,
@@ -47,6 +47,35 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
   const locked = () => !!state.run || state.submitting || state.loading;
   const runPath = id => `/api/runs/${encodeURIComponent(id)}`;
   const statusLabel = status => STATUS_LABELS[status] || '等待状态更新';
+  function appendOverpassAttempts(body, diagnostics) {
+    if (!Number.isSafeInteger(diagnostics?.endpointAttemptCount)) return;
+    const details = document.createElement('details');
+    const summary = document.createElement('summary');
+    const retried = Number.isSafeInteger(diagnostics.callRetryCount) ? `，整次补查 ${diagnostics.callRetryCount} 次` : '';
+    summary.textContent = `Overpass 端点请求 ${diagnostics.endpointAttemptCount} 次${retried}`;
+    details.append(summary);
+    const records = document.createElement('ul');
+    for (const item of diagnostics.attempts || []) {
+      if (!item.endpointHost || !item.callAttempt) continue;
+      const status = item.outcome === 'success' ? '成功' : item.errorCode || (item.outcome === 'error' ? '失败' : '');
+      const facts = [`第 ${item.callAttempt} 次调用`, item.queryIndex ? `查询 ${item.queryIndex}` : '',
+        item.mirrorRound ? `镜像轮次 ${item.mirrorRound}` : '', item.endpointHost,
+        Number.isSafeInteger(item.elapsedMs) ? `${item.elapsedMs} ms` : '',
+        item.httpStatus ? `HTTP ${item.httpStatus}` : '', status];
+      const row = document.createElement('li');
+      row.textContent = facts.filter(Boolean).join(' · ');
+      records.append(row);
+    }
+    if (records.children.length) {
+      if (records.children.length < diagnostics.endpointAttemptCount) {
+        summary.textContent += `，附 ${records.children.length} 条记录`;
+      }
+      details.append(records);
+      body.append(details);
+    } else {
+      body.append(el('div', '', summary.textContent));
+    }
+  }
   const date = value => {
     const parsed = new Date(value);
     return Number.isNaN(parsed.getTime()) ? '时间未提供' : new Intl.DateTimeFormat('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false}).format(parsed);
@@ -149,8 +178,8 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
   function updateForm() {
     const isLocked = locked();
     $('prompt').disabled = isLocked;
-    $('image-input').disabled = isLocked;
-    $('remove-image').disabled = isLocked;
+    $('image-input').disabled = isLocked || state.imageBusy;
+    $('remove-image').disabled = isLocked || state.imageBusy;
     $('consent').disabled = isLocked;
     $('use-case-guide').disabled = isLocked;
     $('mode-demo').disabled = true;
@@ -159,7 +188,7 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
     document.querySelectorAll('.sample-chip').forEach(button => { button.disabled = state.submitting || state.loading; });
     $('new-session').disabled = state.submitting || state.loading;
     $('new-nav').disabled = state.submitting || state.loading;
-    const hasInput = !!($('prompt').value.trim() || state.image);
+    const hasInput = !!($('prompt').value.trim() || state.images.length);
     $('submit-button').disabled = isLocked || state.imageBusy || !hasInput || !modeReady() || (state.mode === 'live' && !$('consent').checked);
     $('submit-label').textContent = state.submitting ? '正在提交…' : state.loading ? '载入记录…' : state.run ? (terminal(state.run) ? '请新建调查' : '正在调查') : '开始调查';
     $('submit-button').title = state.run ? '请新建调查以提交新的线索' : !state.status ? '等待本地服务连接' : !modeReady() ? (state.mode === 'demo' ? '当前服务未启用演示' : '实时环境未就绪，查看右上角连接状态') : state.mode === 'live' && !$('consent').checked ? '请先阅读并勾选本次授权' : '';
@@ -270,42 +299,61 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
   function clearImage() {
     state.imageVersion++;
     state.imageBusy = false;
-    state.image = null;
+    state.images = [];
     $('image-input').value = '';
     $('preview-image').removeAttribute('src');
     $('image-preview').hidden = true;
+    $('image-controls').hidden = true;
     $('upload-empty').hidden = false;
     updateForm();
   }
-  async function readImage(file) {
+  function refreshPreview(index = 0) {
+    if (!state.images.length) { clearImage(); return; }
+    const select = $('preview-select');
+    select.replaceChildren(...state.images.map((image, i) => new Option(`图 ${i + 1} · ${image.name}`, i)));
+    select.selectedIndex = Math.min(index, state.images.length - 1);
+    const current = state.images[select.selectedIndex];
+    $('preview-image').src = current.dataUrl;
+    $('image-name').textContent = current.name;
+    $('image-size').textContent = `${Math.ceil(current.size / 1024)} KB`;
+    $('upload-empty').hidden = true;
+    $('image-controls').hidden = false;
+    $('image-preview').hidden = false;
+    updateForm();
+  }
+  async function readImages(files) {
     if (locked()) { toast('当前为运行记录，请新建调查后添加图片。'); return; }
+    if (state.imageBusy || !files.length) return;
     formError();
-    if (!file || !IMAGE_TYPES.has(file.type)) { formError('仅支持 PNG、JPEG 与 WebP 图片。请转换格式后重试。'); return; }
-    if (!file.size || file.size > MAX_IMAGE_BYTES) { formError('图片不能为空，且大小不得超过 10 MB。'); return; }
+    if (files.some(file => !file || !IMAGE_TYPES.has(file.type) || !file.size)) { formError('请添加有效的 PNG、JPEG 或 WebP 图片。'); return; }
+    if (state.images.length + files.length > 8 || [...state.images, ...files].reduce((sum, file) => sum + file.size, 0) > MAX_IMAGE_BYTES) {
+      formError('同一地点最多 8 张照片，总大小限 10 MB。'); return;
+    }
     const version = ++state.imageVersion;
     state.imageBusy = true;
     updateForm();
     try {
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error('无法读取图片，请重新选择。'));
-        reader.onabort = () => reject(new Error('图片读取已取消。'));
-        reader.readAsDataURL(file);
-      });
-      await new Promise((resolve, reject) => {
-        const image = new Image();
-        image.onload = () => image.naturalWidth && image.naturalHeight ? resolve() : reject(new Error('图片内容无效。'));
-        image.onerror = () => reject(new Error('浏览器无法解码这张图片，请确认格式与内容有效。'));
-        image.src = dataUrl;
-      });
-      if (version !== state.imageVersion || locked()) return;
-      state.image = {name:file.name || `pasted-image.${file.type.split('/')[1]}`, dataUrl};
-      $('preview-image').src = dataUrl;
-      $('image-name').textContent = state.image.name;
-      $('image-size').textContent = file.size >= 1024 * 1024 ? `${(file.size / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(file.size / 1024)} KB`;
-      $('upload-empty').hidden = true;
-      $('image-preview').hidden = false;
+      const additions = [];
+      for (const file of files) {
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(new Error('无法读取图片，请重新选择。'));
+          reader.onabort = () => reject(new Error('图片读取已取消。'));
+          reader.readAsDataURL(file);
+        });
+        await new Promise((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => image.naturalWidth && image.naturalHeight ? resolve() : reject(new Error('图片内容无效。'));
+          image.onerror = () => reject(new Error('浏览器无法解码这张图片，请确认格式与内容有效。'));
+          image.src = dataUrl;
+        });
+        if (version !== state.imageVersion || locked()) return;
+        additions.push({name:file.name || '粘贴图片', dataUrl, size:file.size});
+      }
+      const previousCount = state.images.length;
+      state.images.push(...additions);
+      refreshPreview(previousCount);
     } catch (error) { if (version === state.imageVersion) formError(error.message); }
     finally { if (version === state.imageVersion) { state.imageBusy = false; updateForm(); } }
   }
@@ -463,7 +511,15 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
       $('run-id').textContent = `#${String(run.id).slice(0, 20)}`;
       $('run-id').title = String(run.id);
       $('run-prompt').textContent = str(run.prompt) || '图片调查（未附加文字）';
-      const image = safeRunImage(run.imageUrl);
+      const urls = (run.imageUrls || [run.imageUrl]).map(safeRunImage).filter(Boolean);
+      const select = $('run-image-select');
+      if (select.dataset.run !== run.id) {
+        select.dataset.run = run.id;
+        select.replaceChildren(...urls.map((_, i) => new Option(`图 ${i + 1} / ${urls.length}`, i)));
+      }
+      select.hidden = urls.length < 2;
+      select.onchange = () => { $('run-image').src = urls[select.selectedIndex]; };
+      const image = urls[select.selectedIndex];
       $('run-image').hidden = !image;
       if (image && $('run-image').getAttribute('src') !== image) $('run-image').src = image;
       if (!image) $('run-image').removeAttribute('src');
@@ -626,6 +682,7 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
         const text = [publicCommentary(data.purpose), publicCommentary(data.summary)].filter(Boolean).join('\n');
         const body = node.querySelector('.timeline-body');
         markdown(body, text);
+        appendOverpassAttempts(body, data.diagnostics);
         body.hidden = !text;
         break;
       }
@@ -803,12 +860,12 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
     if (locked()) return;
     const prompt = $('prompt').value.trim();
     formError();
-    if (!prompt && !state.image) { formError('请添加图片或填写调查线索。'); return; }
+    if (!prompt && !state.images.length) { formError('请添加图片或填写调查线索。'); return; }
     if (state.imageBusy) { formError('图片正在读取，请稍候。'); return; }
     if (!modeReady()) { formError('当前模式尚未就绪，请点击右上角检查本地服务连接。'); checkStatus(); return; }
     if (state.mode === 'live' && !$('consent').checked) { formError('实时调查需要你明确同意本次图片分析与外部公开查询。'); return; }
     const body = {prompt, skills:[...state.skills], mode:'live', useCaseGuide:$('use-case-guide').checked};
-    if (state.image) body.image = {...state.image};
+    if (state.images.length) body.images = state.images.map(({dataUrl}) => ({dataUrl}));
     if (state.mode === 'live') body.consent = true;
     state.submitting = true;
     updateForm();
@@ -925,8 +982,14 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
   $('consent').addEventListener('change', () => { formError(); updateForm(); });
   $('mode-demo').addEventListener('click', () => setMode('demo'));
   $('mode-live').addEventListener('click', () => setMode('live'));
-  $('image-input').addEventListener('change', event => { const file = event.target.files?.[0]; if (file) readImage(file); event.target.value = ''; });
-  $('remove-image').addEventListener('click', () => { clearImage(); formError(); });
+  $('image-input').addEventListener('change', event => { readImages(Array.from(event.target.files || [])); event.target.value = ''; });
+  $('preview-select').addEventListener('change', () => refreshPreview($('preview-select').selectedIndex));
+  $('remove-image').addEventListener('click', () => {
+    const index = $('preview-select').selectedIndex;
+    state.images.splice(index, 1);
+    refreshPreview(index);
+    formError();
+  });
   $('run-image').addEventListener('error', () => { $('run-image').hidden = true; });
   let dragDepth = 0;
   $('drop-zone').addEventListener('dragenter', event => { event.preventDefault(); if (!locked()) { dragDepth++; $('drop-zone').classList.add('drag-over'); } });
@@ -935,16 +998,15 @@ import {isGuidanceSetupPhase,isGuidancePreamble} from './run-display.mjs';
   $('drop-zone').addEventListener('drop', event => {
     event.preventDefault(); dragDepth = 0; $('drop-zone').classList.remove('drag-over');
     const files = [...(event.dataTransfer?.files || [])];
-    if (files.length > 1) toast('每次调查使用一张图片，已选取第一张。');
-    if (files[0]) readImage(files[0]);
+    readImages(files);
   });
   // Prevent accidental navigation when a file is dropped outside the upload target.
   window.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault(); });
   window.addEventListener('drop', event => { if (event.dataTransfer?.files?.length) event.preventDefault(); });
   document.addEventListener('paste', event => {
     if (document.querySelector('dialog[open]')) return;
-    const item = [...(event.clipboardData?.items || [])].find(entry => entry.kind === 'file' && entry.type.startsWith('image/'));
-    if (item) { event.preventDefault(); readImage(item.getAsFile()); }
+    const files = [...(event.clipboardData?.items || [])].filter(entry => entry.kind === 'file' && entry.type.startsWith('image/')).map(item => item.getAsFile());
+    if (files.length) { event.preventDefault(); readImages(files); }
   });
   document.querySelectorAll('.sample-chip').forEach(button => button.addEventListener('click', () => {
     newSession({prompt:samples[button.dataset.sample], mode:'live', quiet:true});

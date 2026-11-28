@@ -9,12 +9,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
+import time
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from tool._call_control import current_call
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
 from tool.contract import Observation, RuntimeContext, declared_inputs
@@ -182,6 +185,53 @@ class ExternalLlmClient(Protocol):
     def complete(self, request: LlmQueryRequest) -> LlmQueryResponse:
         """提交组装后的 prompt，返回原文与调用元信息。"""
 
+
+def _sdk_connect_failure(exc: Exception) -> bool:
+    """SDK retains both the original request and HTTPX's failing request."""
+    import httpx
+
+    cause = exc.__cause__
+    if not isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return False
+    # A failed connection on a redirect does not prove that the initial POST was unsent.
+    try:
+        failed_request = cause.request
+    except RuntimeError:
+        return False
+    if failed_request is not getattr(exc, "request", None):
+        return False
+    visited: set[int] = set()
+    while cause and id(cause) not in visited:
+        visited.add(id(cause))
+        if isinstance(cause, ssl.SSLError) and not isinstance(cause, ssl.SSLEOFError):
+            return False
+        cause = cause.__cause__ or cause.__context__
+    return True
+
+
+def _create_message(create: Callable[..., Any], timeout: float, **kwargs: Any) -> Any:
+    deadline = time.monotonic() + timeout
+    control = current_call.get()
+    if control and control.deadline is not None:
+        deadline = min(deadline, control.deadline)
+    failed_request = None
+    for attempt in (0, 1):
+        if control and (reason := control.stop_reason()):
+            raise EngineUnavailableError(*reason)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EngineUnavailableError("模型请求达到总时间预算", "timeout")
+        if control and failed_request is not None:
+            control.record_retry({"endpoint_host": failed_request.url.host, "transport_stage": "connect",
+                                       "retry_count": 0})
+        try:
+            return create(timeout=remaining, **kwargs)
+        except Exception as exc:
+            if attempt or not _sdk_connect_failure(exc):
+                raise
+            failed_request = exc.request
+
+
 class AnthropicMessagesClient:
     """Anthropic Messages API；官方主机标 official，其余 HTTPS 中转标 relay。"""
 
@@ -212,14 +262,18 @@ class AnthropicMessagesClient:
             api_key=self._api_key,
             base_url=self._base_url,
             timeout=self._timeout_sec,
+            max_retries=0,
         )
         try:
-            message = client.messages.create(
+            message = _create_message(
+                client.messages.create, self._timeout_sec,
                 model=request.model,
                 max_tokens=self._max_output_tokens,
                 system=request.system,
                 messages=[{"role": "user", "content": request.user}],
             )
+        except EngineUnavailableError:
+            raise
         except Exception as exc:
             raise EngineUnavailableError(f"Anthropic 调用失败: {exc}") from exc
         text = _anthropic_text(message)
@@ -263,6 +317,7 @@ class OpenAICompatibleClient:
             api_key=self._api_key,
             base_url=self._base_url,
             timeout=self._timeout_sec,
+            max_retries=0,
         )
         messages: list[dict[str, str]] = []
         if request.system.strip():
@@ -277,7 +332,7 @@ class OpenAICompatibleClient:
             }
             if self._reasoning_effort:
                 create_kwargs["extra_body"] = {"reasoning_effort": self._reasoning_effort}
-            stream = client.chat.completions.create(**create_kwargs)
+            stream = _create_message(client.chat.completions.create, self._timeout_sec, **create_kwargs)
             text, response_model = _openai_stream_text(stream, fallback_model=request.model)
         except EngineUnavailableError:
             raise

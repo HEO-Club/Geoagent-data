@@ -64,11 +64,10 @@ class BaiduPanoramaProvider:
         self._cache: dict[str, dict[str, Any]] = {}
 
     def search_images(self, request: ImageSearchRequest) -> list[dict[str, Any]]:
-        """只查 bbox 中心的最近点，不按网格扫一片。"""
+        """查找距离请求中心最近的百度全景。"""
 
-        lat = (request.bbox.south + request.bbox.north) / 2.0
-        lon = (request.bbox.west + request.bbox.east) / 2.0
-        x, y = wgs84_to_bdmc(lon, lat)
+        center = request.search_center
+        x, y = wgs84_to_bdmc(center.lon, center.lat)
         payload = self._get_json(
             {"qt": "qsdata", "x": f"{x:.0f}", "y": f"{y:.0f}"},
             error_prefix="百度全景最近点",

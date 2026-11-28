@@ -63,15 +63,16 @@
             <div class="engine-proof" id="engine-proof" role="status"><span class="status-dot checking" id="engine-dot"></span><div><strong id="engine-title">GeoAgent 智能引擎</strong><p id="engine-detail">视觉理解 · 地理检索 · 证据交叉核验</p></div></div>
 
             <div class="drop-zone" id="drop-zone">
-              <input type="file" id="image-input" accept="image/jpeg,image/png,image/webp" class="visually-hidden" aria-label="选择调查图片">
+              <input type="file" id="image-input" multiple accept="image/jpeg,image/png,image/webp" class="visually-hidden" aria-label="选择同地点调查图片">
               <div class="upload-empty" id="upload-empty">
                 <svg class="landscape-art" viewBox="0 0 150 94" fill="none" aria-hidden="true"><path d="M14 78h122M22 68l29-31 24 25 16-18 37 34" stroke="currentColor" stroke-width="1.2"/><path d="m34 55 17-18 13 14M76 60l15-16 10 12" stroke="currentColor" stroke-width="1.2"/><path d="m44 44 7-7 7 8-8-2Z" fill="currentColor" opacity=".12"/><circle cx="104" cy="23" r="8" stroke="currentColor"/><path d="M15 14v12m-6-6h12M130 54v8m-4-4h8" stroke="currentColor" opacity=".4"/><path d="M17 86c23-13 80-13 115 0" stroke="currentColor" opacity=".3"/><rect x="4.5" y="4.5" width="141" height="85" rx="8" stroke="currentColor" stroke-dasharray="3 5" opacity=".18"/></svg>
-                <label for="image-input" class="upload-label">把一张照片，放在这里<span class="upload-action">选择图片 <svg class="icon small"><use href="#i-arrow"/></svg></span></label>
-                <p>拖放或粘贴图片 · JPG / PNG / WebP · 最大 10 MB</p>
+                <label for="image-input" class="upload-label">添加同一地点的照片<span class="upload-action">选择图片 <svg class="icon small"><use href="#i-arrow"/></svg></span></label>
+                <p>支持拖放或粘贴 JPG / PNG / WebP · 最多 8 张，共 10 MB</p>
               </div>
               <div id="image-preview" class="image-preview" hidden><img id="preview-image" alt="待调查图片预览"><div class="preview-caption"><svg class="icon small"><use href="#i-image"/></svg><span id="image-name"></span><span id="image-size"></span></div><button type="button" id="remove-image" class="image-remove" aria-label="移除图片"><svg class="icon"><use href="#i-close"/></svg></button></div>
             </div>
 
+            <div id="image-controls" class="image-controls" hidden><select id="preview-select" aria-label="选择预览图片"></select><label for="image-input" class="upload-action">继续添加</label></div>
             <label class="field-label" for="prompt">你想了解什么？<span>图片与文字，至少提供一项</span></label>
             <textarea id="prompt" rows="3" maxlength="12000" placeholder="例如：这张照片可能拍摄于哪里？请结合建筑、地形与道路标识寻找线索。"></textarea>
             <div class="sample-row"><span>试一试</span><button type="button" class="sample-chip" data-sample="street">城市街景<svg class="icon tiny"><use href="#i-arrow"/></svg></button><button type="button" class="sample-chip" data-sample="landscape">自然地貌<svg class="icon tiny"><use href="#i-arrow"/></svg></button><button type="button" class="sample-chip" data-sample="architecture">建筑线索<svg class="icon tiny"><use href="#i-arrow"/></svg></button></div>
@@ -91,7 +92,7 @@
             <div class="progress-empty" id="progress-empty"><div class="empty-orbit"><svg class="icon"><use href="#i-compass"/></svg></div><div><h3>好问题，是发现的第一步</h3><p>开始调查后，这里将展示阶段摘要、工具活动与证据进展。</p></div><span class="empty-dots"><i></i><i></i><i></i></span></div>
             <div id="run-meta" class="run-meta" hidden><span id="run-mode-badge" class="mode-badge"></span><span id="run-time"></span><span id="run-id"></span></div>
             <div id="run-metrics" class="run-metrics" hidden><div><span>实际耗时</span><strong id="elapsed-time">—</strong></div><div><span>定位层级</span><strong id="precision-level">等待证据</strong></div><a id="presentation-link" class="button secondary" target="_blank" rel="noopener">展示视图 ↗</a></div>
-            <div id="run-brief" class="run-brief" hidden><img id="run-image" alt="本次调查提交的图片" hidden><p id="run-prompt"></p></div>
+            <div id="run-brief" class="run-brief" hidden><img id="run-image" alt="本次调查提交的图片" hidden><select id="run-image-select" aria-label="查看调查图片" hidden></select><p id="run-prompt"></p></div>
             <ol class="timeline" id="timeline" aria-label="调查进度时间线" aria-busy="false"></ol>
             <div id="run-error" class="run-error" role="alert" hidden><svg class="icon"><use href="#i-info"/></svg><div><h3>本次调查未能完成</h3><p id="run-error-message"></p><button class="text-button" id="retry-run">将线索载入新调查 <svg class="icon small"><use href="#i-arrow"/></svg></button></div></div>
             <div class="progress-foot"><span class="tiny-square"></span>仅展示分析摘要，不展示模型内部推理</div>

@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from http.client import HTTPException
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -20,7 +21,10 @@ from pyproj import Geod, Transformer
 
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.runtime.file_io import retry_file_busy
 
 _OP = "terrain"
 _METHOD = "horn_dem"
@@ -106,9 +110,11 @@ class TerrainInputError(Exception):
 class EngineUnavailableError(Exception):
     """地形栅格无法读取、越界或外部 DEM 服务不可用。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable", *,
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -256,19 +262,18 @@ class OpenTopographyProvider:
         )
         url = f"{self._endpoint}?{query}"
         request = urllib.request.Request(url, method="GET")
+        diagnostics: dict[str, Any] = {}
         request.add_header("User-Agent", self._user_agent)
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout_sec) as response:
-                payload = response.read()
+            payload = read_with_retry(request, timeout=self._timeout_sec, read=lambda response: response.read(),
+                                      diagnostics=diagnostics)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-            raise EngineUnavailableError(
-                f"OpenTopography HTTP {exc.code}: {detail[:200]}",
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise EngineUnavailableError(f"OpenTopography 网络失败: {exc.reason}") from exc
-        except (TimeoutError, OSError) as exc:
-            raise EngineUnavailableError(f"OpenTopography 调用失败: {exc}") from exc
+            exc.close()
+            raise EngineUnavailableError(f"OpenTopography HTTP {exc.code}",
+                                         diagnostics={**diagnostics, "http_status": exc.code}) from exc
+        except (OSError, HTTPException) as exc:
+            code, description = classify_network_error(exc)
+            raise EngineUnavailableError(f"OpenTopography：{description}", code, diagnostics=diagnostics) from exc
         if not _looks_like_tiff(payload):
             preview = payload[:200].decode("utf-8", errors="replace")
             raise EngineUnavailableError(f"OpenTopography 未返回 GeoTIFF: {preview}")
@@ -288,7 +293,7 @@ def execute_terrain(
     except TerrainInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, exc.diagnostics)
 
 def _run(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observation:
     raw = _merge_extensions(dict(inputs))
@@ -412,7 +417,7 @@ def _persist_dem_artifact(dem: DemGrid, ctx: RuntimeContext | None) -> Path | No
             compress="deflate",
         ) as dataset:
             dataset.write(values, 1)
-        os.replace(temp, path)
+        retry_file_busy(os.replace, temp, path)
     except Exception as exc:
         raise EngineUnavailableError(f"无法保存 DEM artifact: {exc}") from exc
     finally:
@@ -1091,7 +1096,7 @@ def _load_geotiff(path: Path) -> DemGrid:
     except ImportError as exc:
         raise EngineUnavailableError("读取 GeoTIFF 需要 rasterio") from exc
     try:
-        with rasterio.open(path) as src:
+        with retry_file_busy(rasterio.open, path) as src:
             values = np.asarray(src.read(1), dtype=float)
             affine: Affine = src.transform
             nodata = src.nodata
@@ -1418,8 +1423,8 @@ def _maybe_json(raw: str) -> Any:
 def _ok(result: dict[str, Any]) -> Observation:
     return Observation(ok=True, result=_strip_forbidden(result))
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)
 
 def _strip_forbidden(value: Any) -> Any:
     if isinstance(value, dict):

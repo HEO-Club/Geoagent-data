@@ -37,7 +37,7 @@ def run_skill_distill(
     bank_path: Path | None = None,
     caller: StructuredCaller | None = None,
 ) -> MergeReport:
-    """从轨迹目录写出技能库。
+    """从轨迹目录、训练 JSONL 或 ZIP 写出技能库。
 
     ``caller`` 缺省时走 ``pipeline.llm.call_structured``。测试注入替身，
     因此本函数在测试中不会访问网络。已有技能库可通过 ``bank_path`` 加深。

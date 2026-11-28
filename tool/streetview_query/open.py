@@ -14,6 +14,6 @@ def execute(
     inputs: dict[str, Any],
     ctx: RuntimeContext | None = None,
 ) -> Observation:
-    """执行 streetview_query.open：按坐标检索 Mapillary 影像并建立会话。"""
+    """解析目标位置，按坐标选择街景源、查找附近全景并建立会话。"""
 
     return execute_open(purpose=purpose, inputs=inputs, ctx=ctx)

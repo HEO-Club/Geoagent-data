@@ -8,10 +8,13 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
+from tool._call_control import CallControl, current_call
+from tool.contract import Observation
 from tool.mcp.media import call_with_images
 from tool.mcp.session import McpSession
 
 ROOT = Path(__file__).resolve().parents[1]
+SATELLITE_AREA = {'bbox': [113.5, 34.7, 113.8, 34.9]}
 
 
 @pytest.fixture
@@ -52,6 +55,105 @@ def test_encoding_failure_cleans_up_and_is_not_success(street_session, monkeypat
     assert images == []
     assert not list(street_session.workspace_dir.rglob('*.png'))
     assert '_streetview_image_consumer' not in street_session.ctx.extras
+
+
+@pytest.mark.parametrize(('operation', 'failure'), [
+    ('crop', 'unregistered'), ('zoom', 'damaged_file'), ('enhance', 'missing_id'),
+])
+def test_edit_publication_requires_a_decodable_image(tmp_path, operation, failure):
+    original = tmp_path / 'original.png'
+    Image.new('RGB', (12, 8), 'red').save(original)
+    session = McpSession(workspace_dir=tmp_path, initial_images=[original])
+    args = {'purpose': 'verify edited image', 'image': '$current_image', 'region': [2, 2, 10, 6]}
+    first, first_images = call_with_images(session, 'image_edit__crop', args)
+    assert first['ok'] and first['artifacts']['model_image_count'] == len(first_images) == 1
+    delivered_id = first['result']['image_id']
+    assert first['artifacts']['model_image_ids'] == [delivered_id]
+    with Image.open(io.BytesIO(base64.b64decode(first_images[0].data))) as image:
+        image.load()
+        assert image.size == (8, 4) and image.getpixel((4, 2))[0] > 240
+    current_images = session.ctx.current_images.copy()
+    if failure == 'damaged_file':
+        damaged = tmp_path / 'damaged.png'
+        damaged.write_bytes(b'incomplete image')
+        result = {'image_id': session.ctx.image_store.register(damaged)}
+    elif failure == 'missing_id':
+        result = {}
+    else:
+        result = {'image_id': 'img_9999'}
+    session.dispatcher = lambda *a, **kw: Observation(ok=True, result=result)
+    payload, images = call_with_images(session, f'image_edit__{operation}', args)
+
+    assert not payload['ok'] and payload['error_code'] == 'image_delivery_failed'
+    assert payload['diagnostics']['stage'] == 'image_delivery'
+    assert not images and payload['result'] is None and payload['artifacts'] == {}
+    assert session.ctx.current_image == delivered_id and session.ctx.current_images == current_images
+    assert session.ctx.previous_tool_result == first['result'] and session.step_results == {1: first['result']}
+
+
+@pytest.fixture
+def map_session(tmp_path):
+    session = McpSession(workspace_dir=tmp_path, dispatcher=lambda *a, **kw: Observation(
+        ok=True, result={'layers': [{'representation': 'vector'}]},
+    ))
+    first, images = call_with_images(session, 'map_layer_query__load_layer', {'purpose': 'offline', 'area': 'Berlin'})
+    assert first['ok'] and not images
+    return session
+
+
+def assert_previous_map_preserved(session):
+    assert session.step_index == 2
+    assert session.ctx.active_area == 'Berlin'
+    assert session.ctx.extras['_previous_tool_step'] == 1
+    assert session.step_results == {1: session.ctx.previous_tool_result}
+    assert session.ctx.previous_tool_result == {'layers': [{'representation': 'vector'}]}
+
+
+@pytest.mark.parametrize('layers', [
+    [{'name': 'roads', 'representation': 'image', 'image_id': 'img_9999'}],
+    [{'name': 'roads', 'representation': 'image', 'image_id': []}],
+    None,
+])
+def test_map_reports_failure_if_image_cannot_be_delivered(map_session, layers):
+    map_session.dispatcher = lambda *a, **kw: Observation(ok=True, result={'layers': layers})
+    payload, images = call_with_images(map_session, 'map_layer_query__load_layer', {'purpose': 'offline', 'area': 'Paris'})
+    assert not payload['ok'] and payload['error_code'] == 'image_delivery_failed'
+    assert payload['diagnostics']['stage'] == 'image_delivery'
+    assert payload['result'] is None and payload['artifacts'] == {}
+    assert images == []
+    assert_previous_map_preserved(map_session)
+
+
+@pytest.mark.parametrize('error_code', ['cancelled', 'timeout'])
+def test_map_stop_during_delivery_discards_pixels_and_preserves_context(map_session, monkeypatch, error_code):
+    from tool.mcp import media
+    path = map_session.workspace_dir / 'roads.png'
+    Image.new('RGB', (16, 16)).save(path)
+    image_id = map_session.ctx.image_store.register(path)
+    layers = [{'name': 'roads', 'representation': 'image', 'image_id': image_id}]
+    map_session.dispatcher = lambda *a, **kw: Observation(ok=True, result={'layers': layers})
+    encode = media.local_image_content
+    control = CallControl()
+
+    def stop_after_encoding(*args):
+        images = encode(*args)
+        assert len(images) == 1
+        if error_code == 'timeout':
+            control.deadline = 0
+        else:
+            control.cancelled.set()
+        return images
+
+    monkeypatch.setattr(media, 'local_image_content', stop_after_encoding)
+    token = current_call.set(control)
+    try:
+        payload, images = call_with_images(map_session, 'map_layer_query__load_layer', {'purpose': 'offline', 'area': 'Paris'})
+    finally:
+        current_call.reset(token)
+    assert payload['error_code'] == error_code
+    assert payload['diagnostics']['stage'] == 'image_delivery'
+    assert not images
+    assert_previous_map_preserved(map_session)
 
 
 def test_search_handles_survive_other_calls_and_do_not_collide(tmp_path):
@@ -107,15 +209,11 @@ def test_real_stdio_streetview_transports_image_and_removes_file(tmp_path, serve
 def test_streetview_transient_transport_retries_once(monkeypatch):
     from tool.streetview_query import _streetview as street
     attempts = []
-    class Response:
-        def __enter__(self): return self
-        def __exit__(self, *args): pass
-        def read(self): return b'image'
     def fetch(request, timeout):
         attempts.append(timeout)
         if len(attempts) == 1:
             raise TimeoutError('transient')
-        return Response()
+        return io.BytesIO(b'image')
     monkeypatch.setattr(street.urllib.request, 'urlopen', fetch)
     assert street._http_bytes('https://example.com', headers={}, timeout_sec=30, error_prefix='test') == b'image'
     assert attempts == [15, 15]
@@ -161,6 +259,90 @@ def test_page_screenshots_and_video_frames_deliver_only_owned_registered_pixels(
             assert image.size == (32, 24)
         assert block.data not in json.dumps(payload)
     assert local_image_content(session, name, {**payload, 'ok': False}) == []
+
+
+@pytest.fixture
+def satellite_session(tmp_path):
+    fixture = runpy.run_path(str(ROOT / 'tests/test_satellite_imagery_compare.py'))
+    session = McpSession(workspace_dir=tmp_path / 'runtime')
+    session.ctx.extras['satellite_imagery_query_provider'] = fixture['FakeSatelliteProvider']()
+    return session
+
+
+@pytest.mark.parametrize('operation', ['retrieve', 'change_time'])
+def test_satellite_query_delivers_pixels_without_revealing_alpha_mask(satellite_session, operation):
+    preview = Image.new('RGBA', (32, 16), (0, 0, 255, 0))
+    preview.paste((0, 255, 0, 255), (0, 0, 16, 16))
+    data = io.BytesIO()
+    preview.save(data, format='PNG')
+    satellite_session.ctx.extras['satellite_imagery_query_provider'].png = data.getvalue()
+    payload, images = call_with_images(satellite_session, f'satellite_imagery_query__{operation}', {
+        'purpose': 'offline satellite query', 'area': SATELLITE_AREA, 'time_range': '2024',
+    })
+    assert payload['ok'], payload
+    assert payload['result']['captured_at'] == '2024-06-12'
+    assert payload['artifacts']['model_image_ids'] == [payload['result']['image_id']]
+    assert payload['artifacts']['model_image_count'] == len(images) == 1
+    with Image.open(io.BytesIO(base64.b64decode(images[0].data))) as image:
+        assert image.getpixel((4, 8))[1] > 240
+        assert image.getpixel((28, 8)) == (128, 128, 128)
+
+
+def test_satellite_compare_time_delivers_diff_then_matching_overlay(satellite_session):
+    provider = satellite_session.ctx.extras['satellite_imagery_query_provider']
+    additional = provider.scenes[0].copy()
+    additional['id'] = 'S2_2022'
+    additional['properties'] = {**additional['properties'], 'datetime': '2022-06-08T02:40:00Z'}
+    provider.scenes.append(additional)
+    payload, images = call_with_images(satellite_session, 'satellite_imagery_compare__compare_time', {
+        'purpose': 'offline satellite comparison', 'area': SATELLITE_AREA, 'times': ['2018', '2022', '2024'],
+    })
+    assert payload['ok'], payload
+    result = payload['result']
+    assert [row['captured_at'] for row in result['sources']] == ['2018-06-08', '2022-06-08', '2024-06-12']
+    assert len(result['pairs']) == 2
+    pair = result['pairs'][0]
+    assert [row['image_id'] for row in result['sources'][:2]] == [pair['image_a'], pair['image_b']]
+    assert payload['artifacts']['model_image_count'] == len(images) == 2
+    assert payload['artifacts']['model_image_ids'] == [pair['diff_image_id'], pair['overlay_image_id']]
+    assert all(image.type == 'image' and image.data not in json.dumps(payload) for image in images)
+
+
+def test_satellite_compare_candidates_delivers_ranked_previews(satellite_session):
+    payload, images = call_with_images(satellite_session, 'satellite_imagery_compare__compare_candidates', {
+        'purpose': 'offline satellite candidates', 'template': 'river',
+        'candidates': [SATELLITE_AREA, {'bbox': [10.0, 50.0, 10.2, 50.2]}],
+    })
+    assert payload['ok'], payload
+    assert payload['artifacts']['model_image_count'] == len(images) == 2
+    assert payload['artifacts']['model_image_ids'] == [row['image_id'] for row in payload['result']['ranked']]
+
+
+@pytest.mark.parametrize(('name', 'result'), [
+    ('satellite_imagery_query__retrieve', {'coverage': False}),
+    ('satellite_imagery_compare__compare_time', {'pairs': [{'reason': 'no_common_valid_pixels'}]}),
+])
+def test_satellite_success_without_a_generated_image_is_preserved(satellite_session, monkeypatch, name, result):
+    body = {'ok': True, 'result': result, 'artifacts': {}}
+    monkeypatch.setattr(McpSession, 'call', lambda *_: body)
+    assert call_with_images(satellite_session, name, {}) == (body, [])
+
+
+def test_satellite_reports_failure_if_an_expected_image_is_outside_workspace(satellite_session, tmp_path, monkeypatch):
+    outside = tmp_path / 'outside.png'
+    inside = satellite_session.workspace_dir / 'inside.png'
+    for path in (outside, inside):
+        Image.new('RGB', (8, 8)).save(path)
+    store = satellite_session.ctx.image_store
+    outside_id = store.register(outside)
+    inside_id = store.register(inside)
+    body = {'ok': True, 'result': {'pairs': [{'diff_image_id': outside_id, 'overlay_image_id': inside_id}]}}
+    monkeypatch.setattr(McpSession, 'call', lambda *_: body)
+    payload, images = call_with_images(satellite_session, 'satellite_imagery_compare__compare_time', {})
+    assert payload['ok'] is False
+    assert payload['error_code'] == 'image_delivery_failed'
+    assert payload['diagnostics']['stage'] == 'image_delivery'
+    assert images == []
 
 
 @pytest.mark.parametrize('content_type', ['text/html; charset=utf-8', 'application/xhtml+xml'])

@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import importlib
 import json
+import ssl
+import time
+import urllib.error
+from http.client import IncompleteRead
 
 import pytest
 from io import BytesIO
@@ -14,9 +19,12 @@ from urllib.parse import parse_qs, urlparse
 from PIL import Image
 
 from tool import execute
+from tool._call_control import CallControl, current_call
 from tool.contract import Observation, RuntimeContext
 from tool.map_layer_query import _layers as layers_mod
 from tool.map_layer_query._layers import LayerInputError, LayerRequest
+from tool.mcp.media import call_with_images
+from tool.mcp.session import McpSession
 
 
 class FakeMapLayerProvider:
@@ -457,6 +465,222 @@ def _set_terrestris_env(monkeypatch: Any) -> None:
     monkeypatch.setenv("MAP_LAYER_WMS_ENDPOINT", "")
     monkeypatch.setenv("MAP_LAYER_WFS_ENDPOINT", "")
     monkeypatch.setenv("MAP_LAYER_WMS_LAYERS", "")
+
+
+def test_place_name_geocoder_socket_uses_map_budget(monkeypatch, tmp_path):
+    _set_terrestris_env(monkeypatch)
+    monkeypatch.setenv("MAP_LAYER_TIMEOUT_SEC", "2")
+    monkeypatch.setenv("GEOCODE_PROVIDER", "amap")
+    monkeypatch.setenv("AMAP_WEB_KEY", "test-only")
+    monkeypatch.setenv("AMAP_TIMEOUT_SEC", "30")
+    calls = []
+
+    def geocode_timeout(request, timeout):
+        calls.append((urlparse(request.full_url).path, timeout))
+        raise TimeoutError("simulated geocoder timeout")
+
+    monkeypatch.setattr(layers_mod.urllib.request, "urlopen", geocode_timeout)
+    payload, images = call_with_images(McpSession(workspace_dir=tmp_path), "map_layer_query__load_layer", {
+        "purpose": "验证范围解析的时间预算", "area": "郑州市", "layers": ["roads"],
+    })
+
+    assert len(calls) == 1 and calls[0][0].endswith("/geo")
+    assert 0 < calls[0][1] <= 2
+    assert payload["error_code"] == "timeout"
+    assert payload["diagnostics"]["stage"] == "scope_geocode"
+    assert not images
+
+
+def test_mcp_sums_network_reconnect_and_file_retry_on_one_map(monkeypatch, tmp_path):
+    import errno
+    from unittest.mock import Mock
+
+    _set_terrestris_env(monkeypatch)
+    monkeypatch.setenv("MAP_LAYER_TIMEOUT_SEC", "15")
+    monkeypatch.setattr(layers_mod, "_MAP_RETRY_DELAY_SEC", 0)
+    get = Mock(side_effect=[ssl.SSLEOFError(), BytesIO(_png_bytes())])
+    monkeypatch.setattr(layers_mod.urllib.request, "urlopen", get)
+    opened = Image.open
+    file_opens = []
+
+    def briefly_locked(file, *args, **kwargs):
+        if isinstance(file, Path):
+            file_opens.append(file)
+            if len(file_opens) == 1:
+                raise OSError(errno.EBUSY, "temporary contention")
+        return opened(file, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", briefly_locked)
+    token = current_call.set(CallControl(deadline=time.monotonic() + 10))
+    try:
+        payload, images = call_with_images(McpSession(workspace_dir=tmp_path), "map_layer_query__load_layer", {
+            "purpose": "check visible image after two independent failures",
+            "area": {"bbox": [13.35, 52.5, 13.37, 52.52]}, "layers": ["roads"],
+        })
+    finally:
+        current_call.reset(token)
+    assert payload["ok"] and len(images) == 1 and len(file_opens) == get.call_count == 2
+    assert payload["diagnostics"]["retry_count"] == 2
+    assert [entry["error_code"] for entry in payload["diagnostics"]["attempts"]] == ["tls_eof", "file_busy"]
+
+
+def test_mcp_retries_only_the_interrupted_layer_and_delivers_both_images(monkeypatch, tmp_path):
+    _set_terrestris_env(monkeypatch)
+    monkeypatch.setenv("MAP_LAYER_TIMEOUT_SEC", "4")
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(layers_mod, "_MAP_RETRY_DELAY_SEC", 0)
+    queries = []
+    requests = []
+    timeouts = []
+
+    def geocode(*, purpose, inputs, ctx):
+        nonlocal now
+        now += 1
+        queries.append(inputs["query"])
+        return Observation(ok=True, result={"results": [{
+            "location": {"lat": 34.8, "lon": 113.6},
+            "bbox": [113.5, 34.7, 113.8, 34.9],
+        }]})
+
+    def urlopen(request, timeout):
+        nonlocal now
+        requests.append(request.full_url)
+        timeouts.append(timeout)
+        now += 0.5
+        if len(requests) == 2:
+            raise urllib.error.URLError(ssl.SSLEOFError("connection interrupted"))
+        color = (255, 0, 0) if len(requests) == 1 else (0, 255, 0)
+        return BytesIO(_png_bytes(color))
+
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", geocode)
+    monkeypatch.setattr(layers_mod.urllib.request, "urlopen", urlopen)
+    payload, images = call_with_images(McpSession(workspace_dir=tmp_path), "map_layer_query__load_layer", {
+        "purpose": "check the two returned maps", "area": "郑州市", "layers": ["roads", "terrain"],
+    })
+
+    assert payload["ok"], payload
+    assert queries == ["郑州市"]
+    assert [parse_qs(urlparse(url).query)["LAYERS"][0] for url in requests] == [
+        "OSM-WMS", "SRTM30-Colored-Hillshade", "SRTM30-Colored-Hillshade",
+    ]
+    assert requests[1] == requests[2]
+    assert timeouts == pytest.approx([3.0, 2.5, 2.0])
+    assert [row["name"] for row in payload["result"]["layers"]] == ["roads", "terrain"]
+    assert payload["result"]["bbox"]["west"] == 113.5
+    assert payload["diagnostics"]["retry_count"] == 1
+    assert payload["diagnostics"]["attempts"][0]["error_code"] == "tls_eof"
+    assert payload["artifacts"]["model_image_count"] == len(images) == 2
+    for index, block in enumerate(images):
+        with Image.open(BytesIO(base64.b64decode(block.data))) as image:
+            image.load()
+            assert image.size == (8, 8)
+            assert image.convert("RGB").getpixel((4, 4))[index] > 240
+
+
+@pytest.mark.parametrize(("fault", "error_code", "stage"), [
+    ("tls_eof", "tls_eof", "before_headers"),
+    ("incomplete_read", "remote_disconnected", "read_body"),
+    ("truncated_png", "remote_disconnected", "read_body"),
+])
+def test_map_disconnect_is_reported_after_exactly_two_gets(monkeypatch, fault, error_code, stage):
+    _set_terrestris_env(monkeypatch)
+    calls = []
+
+    class BrokenResponse(_FakeHttpResponse):
+        def read(self):
+            raise IncompleteRead(b"part", 40)
+
+    def urlopen(request, timeout):
+        calls.append(request.full_url)
+        if fault == "truncated_png":
+            return BytesIO(_png_bytes()[:-12])  # All pixels present but no terminating IEND chunk.
+        if fault == "incomplete_read":
+            return BrokenResponse(b"")
+        raise urllib.error.URLError(ssl.SSLEOFError("private network details"))
+
+    monkeypatch.setattr(layers_mod.urllib.request, "urlopen", urlopen)
+    obs = _load(inputs={"layers": ["roads"]}, ctx=RuntimeContext())
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert not obs.ok and obs.error_code == error_code and obs.result is None
+    assert obs.diagnostics["provider"] == "terrestris"
+    assert obs.diagnostics["endpoint_host"] == "ows.terrestris.de"
+    assert obs.diagnostics["stage"] == "get_map" and obs.diagnostics["layer"] == "roads"
+    assert obs.diagnostics["transport_stage"] == stage
+    assert obs.diagnostics["retry_count"] == 1
+    assert "private network details" not in str(obs)
+
+
+def test_map_reports_first_disconnect_when_retry_returns_http_error(monkeypatch):
+    _set_terrestris_env(monkeypatch)
+    monkeypatch.setattr(layers_mod, "_MAP_RETRY_DELAY_SEC", 0)
+    outcomes = iter([
+        urllib.error.URLError(ssl.SSLEOFError("test disconnect")),
+        urllib.error.HTTPError("https://example.test", 403, "Forbidden", {}, None),
+    ])
+
+    def urlopen(request, timeout):
+        raise next(outcomes)
+
+    monkeypatch.setattr(layers_mod.urllib.request, "urlopen", urlopen)
+    obs = _load(inputs={"layers": ["roads"]}, ctx=RuntimeContext())
+    assert obs.error_code == "provider_error"
+    assert obs.diagnostics["http_status"] == 403 and obs.diagnostics["retry_count"] == 1
+    assert [event["error_code"] for event in obs.diagnostics["attempts"]] == ["tls_eof"]
+
+
+@pytest.mark.parametrize(("kind", "error_code"), [
+    ("certificate", "tls_certificate_failed"),
+    ("forbidden", "provider_error"),
+    ("non_image", "invalid_response"),
+])
+def test_permanent_map_errors_do_not_replay_get(monkeypatch, kind, error_code):
+    _set_terrestris_env(monkeypatch)
+    calls = []
+
+    def urlopen(request, timeout):
+        calls.append(request)
+        if kind == "certificate":
+            raise urllib.error.URLError(ssl.SSLCertVerificationError("invalid chain"))
+        if kind == "forbidden":
+            raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, BytesIO(b"private-error-body"))
+        return BytesIO(b"<html>not a map</html>")
+
+    monkeypatch.setattr(layers_mod.urllib.request, "urlopen", urlopen)
+    obs = _load(inputs={"layers": ["roads"]}, ctx=RuntimeContext())
+    assert len(calls) == 1
+    assert not obs.ok and obs.error_code == error_code and obs.result is None
+    assert obs.diagnostics["retry_count"] == 0
+    if kind == "forbidden":
+        assert obs.diagnostics["http_status"] == 403
+        assert "private-error-body" not in str(obs)
+
+
+@pytest.mark.parametrize("stop", ["cancelled", "timeout"])
+def test_stopped_map_call_does_not_reconnect(monkeypatch, stop):
+    _set_terrestris_env(monkeypatch)
+    calls = []
+    control = CallControl(deadline=time.monotonic() + 3)
+
+    def urlopen(request, timeout):
+        calls.append(timeout)
+        active = current_call.get()
+        assert active is not None
+        if stop == "cancelled":
+            control.cancelled.set()
+        else:
+            active.deadline = time.monotonic() - 1
+        raise urllib.error.URLError(ssl.SSLEOFError("connection interrupted"))
+
+    monkeypatch.setattr(layers_mod.urllib.request, "urlopen", urlopen)
+    token = current_call.set(control)
+    try:
+        obs = _load(inputs={"layers": ["roads"]}, ctx=RuntimeContext())
+    finally:
+        current_call.reset(token)
+    assert len(calls) == 1 and 0 < calls[0] <= 3
+    assert not obs.ok and obs.error_code == stop
+    assert obs.diagnostics["retry_count"] == 0
 
 
 def test_terrestris_roads_uses_osm_wms(monkeypatch: Any) -> None:

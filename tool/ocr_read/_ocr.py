@@ -19,6 +19,7 @@ from tool.image_edit._transform import (
     _try_json,
 )
 from tool.runtime.image_store import ImageResolveError, put_image, resolve_image_ref
+from tool.runtime.file_io import retry_file_busy
 
 _TEXT_KINDS = frozenset({"natural_text", "number", "road_sign", "address", "auto"})
 _DEFAULT_TEXT_KIND = "auto"
@@ -226,7 +227,7 @@ def _load_roi(inputs: dict[str, Any], ctx: RuntimeContext | None) -> LoadedRoi:
 
     source_id, source_path = resolve_image_ref(image_ref, ctx)
     try:
-        with Image.open(source_path) as opened:
+        with retry_file_busy(Image.open, source_path) as opened:
             _check_pixel_count(opened.size, ctx, "max_input_image_pixels")
             source = opened.convert("RGB")
     except OSError as exc:

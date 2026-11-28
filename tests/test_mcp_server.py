@@ -9,13 +9,36 @@ import pytest
 from mcp.types import Tool
 from PIL import Image
 
+from pipeline.tool_catalog_v2 import build_tool_forest_v2
 from tool.contract import Observation, RuntimeContext
-from tool.mcp.catalog import DEFAULT_CATALOG_PATH, load_mcp_tool_specs
-from tool.mcp.session import McpSession, McpSessionError
+from tool.mcp.catalog import DEFAULT_CATALOG_PATH, load_mcp_tool_specs, specs_from_forest
+from tool.mcp.session import McpSession, McpSessionError, observation_payload
 from tool.mcp.server import SERVER_NAME, create_server
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CATALOG = REPO_ROOT / "canonical_tool_catalog_v2.json"
+
+
+def test_observation_diagnostics_allow_only_bounded_transport_facts() -> None:
+    observation = Observation(
+        ok=False,
+        error_code="tls_eof",
+        diagnostics={
+            "stage": "panorama_lookup",
+            "provider": "google",
+            "retry_count": 1,
+            "http_status": True,
+            "url": "https://private.example/path",
+            "attempts": [{"provider": "google", "http_status": 503, "message": "raw"}],
+        },
+    )
+    assert observation_payload(observation)["diagnostics"] == {
+        "stage": "panorama_lookup",
+        "provider": "google",
+        "retry_count": 1,
+        "attempts": [{"provider": "google", "http_status": 503}],
+    }
+    assert "diagnostics" not in observation_payload(Observation(ok=True))
 
 
 def _png(path: Path) -> Path:
@@ -67,6 +90,54 @@ def test_mcp_tool_table_matches_non_terminal_catalog() -> None:
             description=spec.description,
             input_schema=spec.input_schema,
         )
+
+
+@pytest.mark.parametrize("generated", [False, True], ids=["checked-in", "generated"])
+def test_mcp_place_inputs_describe_usable_coordinates_and_providers(generated: bool) -> None:
+    specs = (
+        specs_from_forest(build_tool_forest_v2(REPO_ROOT / "canonical_tool_catalog.json"))
+        if generated else load_mcp_tool_specs(CATALOG)
+    )
+    fields = {spec.name: spec.input_schema["properties"] for spec in specs}
+    street = fields["streetview_query__open"]
+    coordinates = street["coordinates"]
+    assert coordinates["type"] == "array" and coordinates["items"] == {"type": "number"}
+    assert "[lon,lat]" in coordinates["description"] and "$previous_coordinates" not in coordinates["description"]
+    assert "{lat,lon,radius_m}" in street["area"]["description"] and "$active_area" in street["area"]["description"]
+    assert all(name in street["provider"]["description"] for name in ("auto", "baidu", "google", "mapillary"))
+    assert "enum" not in street["provider"]  # Existing provider aliases remain valid.
+    for operation in ("poi_search", "browse"):
+        poi = fields[f"poi_search__{operation}"]
+        assert set(poi["provider"]["enum"]) == {"auto", "amap", "overpass"}
+        assert "google" not in poi["provider"]["description"].lower()
+        center = poi["center"]["description"]
+        assert "{lat,lon}" in center and "[lat,lon]" in center
+        assert "接受地点字符串" not in center
+
+
+@pytest.mark.parametrize("generated", [False, True], ids=["checked-in", "generated"])
+def test_page_reader_advertises_optional_fallback_link(generated: bool) -> None:
+    specs = (specs_from_forest(build_tool_forest_v2(REPO_ROOT / "canonical_tool_catalog.json"))
+             if generated else load_mcp_tool_specs(CATALOG))
+    schema = next(spec.input_schema for spec in specs if spec.name == "web_page_read__open_result")
+    field = schema["properties"]["fallback_for"]
+    assert field["type"] == "string" and "read_ref" in field["description"]
+    assert "fallback_for" not in schema["required"]
+
+
+def test_osm_tag_map_schema_exposes_supported_value_types() -> None:
+    specs = load_mcp_tool_specs(CATALOG)
+    checked = set()
+    for spec in specs:
+        if spec.tool != "osm_query":
+            continue
+        for name, prop in spec.input_schema["properties"].items():
+            if name == "tags" or name.endswith("_tags"):
+                assert prop["type"] == "object"
+                assert set(prop["additionalProperties"]["type"]) == {"string", "number", "boolean", "null"}
+                assert '{"highway":"*"}' in prop["description"]
+                checked.add((spec.operation, name))
+    assert {("query", "tags"), ("count", "tags"), ("near", "reference_tags")} <= checked
 
 
 def test_call_forwards_purpose_and_inputs_to_dispatcher(tmp_path: Path) -> None:

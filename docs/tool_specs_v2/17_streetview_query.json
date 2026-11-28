@@ -2,32 +2,32 @@
   "schema_version": "geoagent_tool_implementation_spec_v1",
   "ordinal": 17,
   "research_date": "2026-08-31",
-  "research_status": "design_researched_not_runtime_implemented",
+  "research_status": "runtime_implemented_provider_mock_verified",
   "catalog_source": "canonical_tool_catalog_v2.json",
   "canonical_tool": {
     "canonical": {
       "name": "streetview_query",
-      "description": "打开、导航、切换或截取街景会话。",
+      "description": "打开、导航、切换或截取街景会话。open 可用坐标或地名，支持海外地名解析。",
       "executor": "streetview_service",
       "usage": "仅在需要访问该真实执行器并获得新证据时调用；先选择 operation，再按其 input_schema 填 inputs。缺少执行级参数时按 acquisition_hint 获取，不得编造坐标、文件、会话或前置结果。",
       "operations": [
         {
           "name": "open",
-          "description": "打开指定地点或候选点的街景；纯地名由本工具内部先 geocode，没有坐标再按名称查 POI",
+          "description": "打开指定坐标或地名附近的街景",
           "aliases": [
             "retrieve",
             "query"
           ],
           "input_schema": {
-            "description": "打开指定地点或坐标的街景。",
+            "description": "按 WGS84 坐标查找附近全景。传地名时先解析地点；海外地名可用 country_code 提示 Google Places。",
             "fields": [
               {
                 "name": "area",
                 "type": "location",
                 "required": false,
                 "requirement_level": "optional",
-                "description": "地理查询范围，可为标准地名、行政区、bbox 或中心点加半径；应保留原始范围精度。",
-                "acquisition_hint": "从 working_scope、当前候选或前一步地图结果提取真实区域；来源没有时不得补写。",
+                "description": "可传完整地名、WGS84 bbox [west,south,east,north] 或 {lat,lon,radius_m}。中心点对象可省略半径。",
+                "acquisition_hint": "从 Thought、working_scope 或前一步结果提取地点名、bbox 或坐标；来源没有时不得编造。",
                 "context_sources": [
                   "active_area"
                 ],
@@ -52,14 +52,14 @@
                 "item_type": null,
                 "minimum": null,
                 "maximum": null,
-                "example": "郑州附近黄河沿线"
+                "example": "江西赣州市赣县区梅林大桥附近"
               },
               {
                 "name": "coordinates",
                 "type": "array",
                 "required": false,
                 "requirement_level": "optional",
-                "description": "WGS84 坐标。",
+                "description": "输入必须是真实坐标。WGS84 数值数组顺序为 [lon,lat]（经度、纬度），前置结果中的 {lat,lon} 对象可直接传给 area。",
                 "acquisition_hint": "引用地图/OSM/地理编码前一步真实返回的坐标，不得由模型编造。",
                 "context_sources": [
                   "previous_coordinates"
@@ -81,7 +81,7 @@
                 "type": "string",
                 "required": false,
                 "requirement_level": "optional",
-                "description": "街景服务提供方。",
+                "description": "街景服务可选 auto、baidu、google、mapillary。auto 根据坐标在中国大陆选百度，在境外选 Google。",
                 "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
                 "context_sources": [],
                 "context_default": null,
@@ -94,6 +94,22 @@
                 "minimum": null,
                 "maximum": null,
                 "example": null
+              },
+              {
+                "name": "country_code",
+                "type": "string",
+                "required": false,
+                "requirement_level": "optional",
+                "description": "地名所在国家或地区的两位代码，帮助选择地名解析服务。",
+                "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+                "context_sources": [],
+                "context_default": null,
+                "aliases": [],
+                "allowed_values": [],
+                "item_type": null,
+                "minimum": null,
+                "maximum": null,
+                "example": "JP"
               }
             ],
             "required_any": [
@@ -141,8 +157,8 @@
                 "type": "location",
                 "required": false,
                 "requirement_level": "optional",
-                "description": "地理查询范围，可为标准地名、行政区、bbox 或中心点加半径；应保留原始范围精度。",
-                "acquisition_hint": "从 working_scope、当前候选或前一步地图结果提取真实区域；来源没有时不得补写。",
+                "description": "WGS84 bbox [west,south,east,north]，或 {lat, lon, radius_m}。不接受地名；纯地名请先 geocode。",
+                "acquisition_hint": "引用 geocode 或前一步地图结果中的 bbox、中心点加半径，或已是几何的 $active_area；来源没有坐标时不得编造。",
                 "context_sources": [
                   "active_area"
                 ],
@@ -166,7 +182,11 @@
                 "item_type": null,
                 "minimum": null,
                 "maximum": null,
-                "example": "郑州附近黄河沿线"
+                "example": {
+                  "lat": 34.75,
+                  "lon": 113.65,
+                  "radius_m": 2000
+                }
               },
               {
                 "name": "direction",
@@ -252,8 +272,8 @@
                 "type": "location",
                 "required": false,
                 "requirement_level": "optional",
-                "description": "地理查询范围，可为标准地名、行政区、bbox 或中心点加半径；应保留原始范围精度。",
-                "acquisition_hint": "从 working_scope、当前候选或前一步地图结果提取真实区域；来源没有时不得补写。",
+                "description": "WGS84 bbox [west,south,east,north]，或 {lat, lon, radius_m}。不接受地名；纯地名请先 geocode。",
+                "acquisition_hint": "引用 geocode 或前一步地图结果中的 bbox、中心点加半径，或已是几何的 $active_area；来源没有坐标时不得编造。",
                 "context_sources": [
                   "active_area"
                 ],
@@ -277,7 +297,11 @@
                 "item_type": null,
                 "minimum": null,
                 "maximum": null,
-                "example": "郑州附近黄河沿线"
+                "example": {
+                  "lat": 34.75,
+                  "lon": 113.65,
+                  "radius_m": 2000
+                }
               },
               {
                 "name": "time_range",
@@ -466,8 +490,8 @@
         "type": "location",
         "required": false,
         "requirement_level": "optional",
-        "purpose": "地理查询范围，可为标准地名、行政区、bbox 或中心点加半径；应保留原始范围精度。",
-        "how_to_obtain": "从 working_scope、当前候选或前一步地图结果提取真实区域；来源没有时不得补写。",
+        "purpose": "可传完整地名、WGS84 bbox [west,south,east,north] 或 {lat,lon,radius_m}。中心点对象可省略半径。",
+        "how_to_obtain": "从 Thought、working_scope 或前一步结果提取地点名、bbox 或坐标；来源没有时不得编造。",
         "context_sources": [
           "active_area"
         ],
@@ -475,7 +499,7 @@
         "allowed_values": [],
         "minimum": null,
         "maximum": null,
-        "example": "郑州附近黄河沿线",
+        "example": "江西赣州市赣县区梅林大桥附近",
         "aliases": [
           "区域",
           "地区",
@@ -499,7 +523,7 @@
         "type": "array",
         "required": false,
         "requirement_level": "optional",
-        "purpose": "WGS84 坐标。",
+        "purpose": "输入必须是真实坐标。WGS84 数值数组顺序为 [lon,lat]（经度、纬度），前置结果中的 {lat,lon} 对象可直接传给 area。",
         "how_to_obtain": "引用地图/OSM/地理编码前一步真实返回的坐标，不得由模型编造。",
         "context_sources": [
           "previous_coordinates"
@@ -521,7 +545,7 @@
         "type": "string",
         "required": false,
         "requirement_level": "optional",
-        "purpose": "街景服务提供方。",
+        "purpose": "街景服务可选 auto、baidu、google、mapillary。auto 根据坐标在中国大陆选百度，在境外选 Google。",
         "how_to_obtain": "从当前 Thought、task 或前置工具真实结果中取得 provider；来源没有时不得编造。",
         "context_sources": [],
         "context_default": null,
@@ -533,6 +557,22 @@
           "服务",
           "数据源"
         ],
+        "validation_note": "可选字段缺失不应自动判为不可执行。"
+      },
+      {
+        "name": "country_code",
+        "type": "string",
+        "required": false,
+        "requirement_level": "optional",
+        "purpose": "地名所在国家或地区的两位代码，帮助选择地名解析服务。",
+        "how_to_obtain": "从当前 Thought、task 或前置工具真实结果中取得 country_code；来源没有时不得编造。",
+        "context_sources": [],
+        "context_default": null,
+        "allowed_values": [],
+        "minimum": null,
+        "maximum": null,
+        "example": "JP",
+        "aliases": [],
         "validation_note": "可选字段缺失不应自动判为不可执行。"
       }
     ],
@@ -564,8 +604,8 @@
         "type": "location",
         "required": false,
         "requirement_level": "optional",
-        "purpose": "地理查询范围，可为标准地名、行政区、bbox 或中心点加半径；应保留原始范围精度。",
-        "how_to_obtain": "从 working_scope、当前候选或前一步地图结果提取真实区域；来源没有时不得补写。",
+        "purpose": "WGS84 bbox [west,south,east,north]，或 {lat, lon, radius_m}。不接受地名；纯地名请先 geocode。",
+        "how_to_obtain": "引用 geocode 或前一步地图结果中的 bbox、中心点加半径，或已是几何的 $active_area；来源没有坐标时不得编造。",
         "context_sources": [
           "active_area"
         ],
@@ -573,7 +613,11 @@
         "allowed_values": [],
         "minimum": null,
         "maximum": null,
-        "example": "郑州附近黄河沿线",
+        "example": {
+          "lat": 34.75,
+          "lon": 113.65,
+          "radius_m": 2000
+        },
         "aliases": [
           "区域",
           "地区",
@@ -658,8 +702,8 @@
         "type": "location",
         "required": false,
         "requirement_level": "optional",
-        "purpose": "地理查询范围，可为标准地名、行政区、bbox 或中心点加半径；应保留原始范围精度。",
-        "how_to_obtain": "从 working_scope、当前候选或前一步地图结果提取真实区域；来源没有时不得补写。",
+        "purpose": "WGS84 bbox [west,south,east,north]，或 {lat, lon, radius_m}。不接受地名；纯地名请先 geocode。",
+        "how_to_obtain": "引用 geocode 或前一步地图结果中的 bbox、中心点加半径，或已是几何的 $active_area；来源没有坐标时不得编造。",
         "context_sources": [
           "active_area"
         ],
@@ -667,7 +711,11 @@
         "allowed_values": [],
         "minimum": null,
         "maximum": null,
-        "example": "郑州附近黄河沿线",
+        "example": {
+          "lat": 34.75,
+          "lon": 113.65,
+          "radius_m": 2000
+        },
         "aliases": [
           "区域",
           "地区",

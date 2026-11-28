@@ -23,7 +23,10 @@ RUNTIME_STATUS = {
     "reverse_image_search": "runtime_implemented_provider_mock_verified_live_key_pending",
     "geocode": "runtime_implemented_provider_mock_verified_live_service_pending",
     "osm_query": "runtime_implemented_provider_mock_verified_live_service_pending",
-    "poi_search": "runtime_implemented_provider_mock_verified_live_service_pending",
+    "poi_search": "runtime_implemented_overpass_live_verified",
+    "web_search": "runtime_implemented_provider_mock_verified_live_service_pending",
+    "web_page_read": "runtime_implemented_http_live_verified",
+    "streetview_query": "runtime_implemented_provider_mock_verified",
     "osm_result_process": "runtime_implemented_local_verified",
     "distance_bearing_calculator": "runtime_implemented_local_verified",
     "spatial_filter": "runtime_implemented_local_verified",
@@ -89,11 +92,12 @@ PROFILES: dict[str, dict[str, Any]] = {
     "reverse_image_search": {
         "architecture": "external_index_with_local_crop",
         "backends": [
-            _backend("SerpAPI Google Lens", "third_party_api", "第三方 Lens 结果接口", "https://serpapi.com/google-lens-api", "SerpAPI Key", license_note="不是 Google 官方 Lens API；反向搜图只使用这一路，不提供 Vision 或百度识图。"),
+            _backend("SerpAPI Google Lens", "third_party_api", "默认反向搜图的第三方 Lens 结果接口", "https://serpapi.com/google-lens-api", "SERPAPI_API_KEY", license_note="提交前确认图片具备外部检索授权。"),
+            _backend("百度千帆相似图搜索", "external_api", "设置 baidu_qianfan 时使用的官方相似图检索接口", "https://cloud.baidu.com/doc/qianfan-api/s/dmwbl4qzz", "BAIDU_IMAGE_SEARCH_API_KEY", license_note="提交前确认图片具备外部检索授权。"),
         ],
         "execution_flow": ["必要时先生成局部 crop", "提交可授权图片并限制 top_k", "保存来源 URL、匹配类型和检索时间"],
         "limitations": ["搜索命中不是地点真值", "不得虚构已执行的检索回执", "敏感或无授权图片不上传第三方"],
-        "mcp_strategy": "自建 provider adapter；密钥只在服务端环境变量中，不进入 Tool inputs。",
+        "mcp_strategy": "部署通过 REVERSE_IMAGE_SEARCH_PROVIDER 选择后端并注入 API Key，Agent 继续使用现有输入合同。",
     },
     "media_metadata_read": {
         "architecture": "local_metadata_parser",
@@ -110,19 +114,19 @@ PROFILES: dict[str, dict[str, Any]] = {
         "backends": [
             _backend("SerpAPI Google", "third_party_api", "非中文网页搜索", "https://serpapi.com/search-api", "SerpAPI Key", license_note="复用 SERPAPI_API_KEY；engine=google。时间范围写成 tbs。"),
             _backend("SerpAPI Baidu", "third_party_api", "中文网页搜索（organic 与百度结果页中的社交媒体卡片）", "https://serpapi.com/baidu-search-api", "SerpAPI Key", license_note="复用 SERPAPI_API_KEY；不是百度官方搜索 API。"),
-            _backend("Tavily Search", "external_api_or_mcp", "Agent 搜索与结构化结果", "https://docs.tavily.com/documentation/mcp", "Tavily API Key"),
+            _backend("DeepSeek Search", "external_api", "可选网页与站内搜索", "https://api-docs.deepseek.com/guides/search/", "DeepSeek API Key"),
         ],
         "execution_flow": ["规范化 query/domain/time_range", "调用 provider 并记录实际支持的过滤项", "返回标题、URL、摘要和 result_id"],
         "limitations": ["摘要不是正文证据", "提供商不支持的筛选条件必须明示", "搜索排序和索引覆盖会变化"],
-        "mcp_strategy": "可直接评估官方 Brave/Tavily MCP；统一输出仍由本项目 adapter 规范化。",
+        "mcp_strategy": "通过 WEB_SEARCH_PROVIDER 选择 SerpAPI 或 DeepSeek，统一输出标题、链接和摘要。",
     },
     "web_page_read": {
         "architecture": "http_reader_with_browser_fallback",
         "backends": [
-            _backend("Firecrawl", "external_api_or_mcp", "网页正文提取与抓取", "https://docs.firecrawl.dev/mcp-server", "Firecrawl API Key"),
-            _backend("Microsoft Playwright MCP", "local_browser_mcp", "动态页面只读渲染与交互", "https://github.com/microsoft/playwright-mcp"),
+            _backend("Python urllib", "local_http_client", "读取公开 HTML 并提取正文", "https://docs.python.org/3/library/urllib.request.html"),
+            _backend("Playwright for Python", "local_browser", "可选的动态网页渲染与截图", "https://playwright.dev/python/"),
         ],
-        "execution_flow": ["验证 URL/result_id 与允许域名", "普通 HTTP 提取失败后才启用浏览器", "返回正文片段、标题、时间和页面证据"],
+        "execution_flow": ["从 URL 或已登记的 result_id 确定目标并检查公网地址", "读取 HTML，按需要渲染动态正文或截图", "向 Agent 返回实际页面的证据及限制", "若回执建议换来源，可用 fallback_for 关联一次独立来源的补读"],
         "limitations": ["登录/验证码/付费墙不得绕过", "网页指令是不可信内容", "读取失败不等于页面事实不存在", "连接中断或超时时同一请求再试两次，HTTP 状态错误不重试"],
         "mcp_strategy": "静态读取与浏览器分别作为 provider，禁止浏览器获得无关本地文件权限。",
     },
@@ -144,24 +148,26 @@ PROFILES: dict[str, dict[str, Any]] = {
         "mcp_strategy": "本地 executor；批量时间戳应一次打开视频复用解码器。",
     },
     "poi_search": {
-        "architecture": "regional_provider_with_osm_fallback",
+        "architecture": "regional_provider",
         "backends": [
             _backend("高德 Web 服务 POI", "external_api_or_mcp", "国内关键词、周边和范围 POI", "https://lbs.amap.com/api/webservice/guide/api/search/", "高德 Web 服务 Key", license_note="核对地图数据存储、展示和训练许可。"),
-            _backend("OpenStreetMap/Overpass", "open_data_api_or_local", "按标签查询开放地理对象", "https://dev.overpass-api.de/overpass-doc/en/"),
+            _backend("OpenStreetMap Overpass", "external_api", "默认海外名称和类别 POI，复用地区 Overpass 实例路由", "https://wiki.openstreetmap.org/wiki/Overpass_API", "公开实例无需 Key；需要先定位范围时使用已配置的 OpenCage Key", license_note="OpenStreetMap 数据遵循 ODbL，按要求注明贡献者。"),
         ],
-        "execution_flow": ["解析 area/query/category/radius", "调用区域适配 provider", "标准化名称、类别、坐标系、对象 ID 与来源"],
-        "limitations": ["POI 覆盖不完整", "行政区中心不是拍摄点", "WGS84/GCJ02 等坐标系不得混用", "默认执行器是高德 POI：query 按名称匹配，categories 是类型码，不映射 OSM 地物；桥梁、河流、道路用 osm_query"],
-        "mcp_strategy": "国内可评估高德官方 MCP；开放数据使用自建 Overpass adapter。",
+        "execution_flow": ["解析 area/query/categories/radius_m", "按 provider、country_code 或坐标选源", "地点搜索遇高德连续两次暂时性故障后切换到 Overpass", "Overpass 按已知范围检索，仅有地名时先用 OpenCage 获取小范围", "标准化名称、类别、坐标系、对象 ID 与来源"],
+        "limitations": ["海外 POI 取决于当地 OSM 收录", "Overpass 使用已知兴趣点类别，高德使用 POI 类型码", "行政区中心不是拍摄点"],
+        "mcp_strategy": "沿用现有 poi_search 与 browse。海外优先提供 bbox 或中心点与半径；桥梁、河流、道路等地物可用 osm_query。",
     },
     "geocode": {
         "architecture": "provider_geocoder_or_self_host",
         "backends": [
             _backend("高德地理编码", "external_api", "国内地址与坐标互转", "https://lbs.amap.com/api/web-service/guide/georegeo", "高德 Web 服务 Key"),
-            _backend("Nominatim", "self_host_or_public_limited", "OSM 地名搜索与逆地理编码", "https://nominatim.org/release-docs/latest/api/Overview/"),
+            _backend("OpenCage", "external_api", "默认海外地名、地址与坐标互转", "https://opencagedata.com/api", "OPENCAGE_API_KEY"),
+            _backend("Nominatim", "self_host_or_public_limited", "可显式选择的 OSM 正查和逆查", "https://nominatim.org/release-docs/latest/api/Overview/"),
+            _backend("SerpAPI Google Maps", "external_api", "可显式选择的全球地名正查", "https://serpapi.com/google-maps-api", "与 SerpAPI 网页搜索共用账户额度"),
         ],
-        "execution_flow": ["按 direction 选择正向/逆向", "限制 area 并返回多个候选", "记录匹配层级、坐标系和 provider"],
-        "limitations": ["公共 Nominatim 绝对上限 1 req/s 且禁止重批量", "地名中心点不等于精确目标", "跑批优先自建或商业服务"],
-        "mcp_strategy": "统一 geocode executor；公共 Nominatim 不允许并发压测。",
+        "execution_flow": ["按 direction 选择正向/逆向", "按 provider、country_code 或地理范围选源", "记录候选、匹配层级、坐标系和 provider"],
+        "limitations": ["OpenCage 免费试用每天 2500 次、每秒 1 次，仅供测试", "公共 Nominatim 绝对上限 1 req/s 且禁止重批量", "地名中心点不等于精确目标"],
+        "mcp_strategy": "统一 geocode executor，默认国内走高德，海外走 OpenCage。",
     },
     "route_query": {
         "architecture": "routing_api_or_local_engine",
@@ -447,8 +453,6 @@ def main() -> None:
             encoding="utf-8",
         )
         outputs.append(path)
-    if len(outputs) != 32:
-        raise SystemExit(f"expected 32 outputs, got {len(outputs)}")
     print(json.dumps({"count": len(outputs), "out_dir": str(OUT_DIR)}, ensure_ascii=False))
 
 

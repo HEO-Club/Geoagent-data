@@ -2,7 +2,7 @@
   "schema_version": "geoagent_tool_implementation_spec_v1",
   "ordinal": 7,
   "research_date": "2026-08-31",
-  "research_status": "design_researched_not_runtime_implemented",
+  "research_status": "runtime_implemented_provider_mock_verified_live_service_pending",
   "catalog_source": "canonical_tool_catalog_v2.json",
   "canonical_tool": {
     "canonical": {
@@ -542,11 +542,11 @@
         "license_note": "复用 SERPAPI_API_KEY；不是百度官方搜索 API。"
       },
       {
-        "name": "Tavily Search",
-        "kind": "external_api_or_mcp",
-        "role": "Agent 搜索与结构化结果",
-        "official_url": "https://docs.tavily.com/documentation/mcp",
-        "authentication": "Tavily API Key",
+        "name": "DeepSeek Search",
+        "kind": "external_api",
+        "role": "可选网页与站内搜索",
+        "official_url": "https://api-docs.deepseek.com/guides/search/",
+        "authentication": "DeepSeek API Key",
         "license_note": "使用前核对软件与数据许可。"
       }
     ],
@@ -560,7 +560,7 @@
       "提供商不支持的筛选条件必须明示",
       "搜索排序和索引覆盖会变化"
     ],
-    "mcp_strategy": "运行时使用 SerpAPI Google / Baidu adapter；统一输出仍由本项目 adapter 规范化。"
+    "mcp_strategy": "通过 WEB_SEARCH_PROVIDER 选择 SerpAPI 或 DeepSeek，统一输出标题、链接和摘要。"
   },
   "recommended_executor_contract": {
     "required_result_fields": [

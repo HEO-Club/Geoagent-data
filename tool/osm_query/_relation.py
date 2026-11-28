@@ -83,15 +83,15 @@ def execute_near(
         also_name = _text(parsed_inputs.get("also"))
         subject = _filters(
             parsed_inputs.get("subject"),
-            _parse_tags(parsed_inputs.get("subject_tags")),
+            _parse_tags(parsed_inputs.get("subject_tags"), field="subject_tags"),
             field="subject",
         )
         reference = _filters(
             parsed_inputs.get("reference"),
-            _parse_tags(parsed_inputs.get("reference_tags")),
+            _parse_tags(parsed_inputs.get("reference_tags"), field="reference_tags"),
             field="reference",
         )
-        also_tags = _parse_tags(parsed_inputs.get("also_tags"))
+        also_tags = _parse_tags(parsed_inputs.get("also_tags"), field="also_tags")
         also = _optional_filters(parsed_inputs.get("also"), also_tags, field="also")
         within_m = _positive_meters(parsed_inputs.get("within_m"), default=_DEFAULT_WITHIN_M, field="within_m")
         within_also_m = _positive_meters(
@@ -105,7 +105,8 @@ def execute_near(
             reference=reference_name,
             also=also_name,
         )
-        provider, scope, timeout_sec, limit = _bound_scope(parsed_inputs, ctx)
+        # near scans overlapping tiles that can extend beyond the user's circle or box.
+        provider, scope, timeout_sec, limit = _bound_scope(parsed_inputs, ctx, tiled=True)
         found = search_places(
             provider=provider,
             scope=scope,
@@ -172,7 +173,7 @@ def execute_near(
     except OsmQueryInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics=exc.diagnostics)
 
 
 def execute_crossings(
@@ -188,7 +189,7 @@ def execute_crossings(
         parsed_inputs = declared_inputs(inputs, *_CROSSINGS_INPUT_FIELDS)
         line = _filters(
             parsed_inputs.get("line"),
-            _parse_tags(parsed_inputs.get("line_tags")),
+            _parse_tags(parsed_inputs.get("line_tags"), field="line_tags"),
             field="line",
         )
         kinds = _parse_kinds(parsed_inputs.get("kinds"))
@@ -215,7 +216,7 @@ def execute_crossings(
     except OsmQueryInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics=exc.diagnostics)
 
 
 def execute_intersect(
@@ -231,12 +232,12 @@ def execute_intersect(
         parsed_inputs = declared_inputs(inputs, *_INTERSECT_INPUT_FIELDS)
         subject = _filters(
             parsed_inputs.get("subject"),
-            _parse_tags(parsed_inputs.get("subject_tags")),
+            _parse_tags(parsed_inputs.get("subject_tags"), field="subject_tags"),
             field="subject",
         )
         reference = _filters(
             parsed_inputs.get("reference"),
-            _parse_tags(parsed_inputs.get("reference_tags")),
+            _parse_tags(parsed_inputs.get("reference_tags"), field="reference_tags"),
             field="reference",
         )
         cluster_m = _positive_meters(
@@ -285,12 +286,14 @@ def execute_intersect(
     except OsmQueryInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics=exc.diagnostics)
 
 
 def _bound_scope(
     inputs: dict[str, Any],
     ctx: RuntimeContext | None,
+    *,
+    tiled: bool = False,
 ) -> tuple[Any, QueryScope, int, int]:
     timeout_sec = _env_timeout_int()
     scope = _resolve_scope(
@@ -299,7 +302,7 @@ def _bound_scope(
         spatial_relation="within",
         radius_m=_parse_radius_m(inputs.get("radius_m")),
     )
-    provider = _resolve_provider(ctx)
+    provider = _resolve_provider(ctx, scope=None if tiled else scope)
     if scope.kind == _KIND_AREA_NAME and scope.name:
         scope = _resolve_admin_scope(scope.name, provider, ctx, timeout_sec=timeout_sec)
     return provider, scope, timeout_sec, _parse_limit(inputs.get("limit"))

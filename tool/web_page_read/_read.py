@@ -2,30 +2,41 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
+import math
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from io import BytesIO
 from typing import Any, Protocol, runtime_checkable
 
+from tool._call_control import current_call
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._http_safety import (
+    HeaderDeadline as _HeaderDeadline,
     PublicHttpRedirectHandler,
     UnsafeHttpUrlError,
+    normalize_http_url,
     require_public_http_url,
     require_public_page_url,
     PublicPageHTTPHandler,
     PublicPageHTTPSHandler,
 )
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
 
 _DEFAULT_TIMEOUT_SEC = 30.0
 _HTTP_ATTEMPTS = 3
+_RENDER_WAIT_SEC = 5.0
+_RENDER_POLL_MS = 200
 _DEFAULT_MAX_BYTES = 2 * 1024 * 1024
 _DEFAULT_MAX_REDIRECTS = 5
 _DEFAULT_USER_AGENT = "geoagent-dataset/1.0 (web_page_read; local)"
@@ -116,16 +127,20 @@ class ReadInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实网页读取器未配置、被闸门拒绝或无法初始化。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable",
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 class FetchError(Exception):
     """抓取或解码网页失败。"""
 
-    def __init__(self, message: str, error_code: str = "fetch_failed") -> None:
+    def __init__(self, message: str, error_code: str = "fetch_failed",
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 @dataclass(frozen=True)
 class PageReadRequest:
@@ -133,6 +148,7 @@ class PageReadRequest:
 
     url: str
     want_screenshot: bool = False
+    deadline: float | None = None
 
 @dataclass(frozen=True)
 class PageReadResult:
@@ -149,6 +165,7 @@ class PageReadResult:
     restriction: str | None = None
     needs_js: bool = False
     status: int | None = None
+    diagnostics: dict[str, Any] | None = None
 
 @runtime_checkable
 class PageReader(Protocol):
@@ -177,13 +194,17 @@ class HttpStaticReader:
 
     def read(self, request: PageReadRequest) -> PageReadResult:
         fetched_at = _now_iso()
+        diagnostics: dict[str, Any] = {"provider": self.name, "stage": "response", "retry_count": 0}
         status, final_url, content_type, body = _http_get(
             request.url,
             timeout_sec=self._timeout_sec,
             max_bytes=self._max_bytes,
             max_redirects=self._max_redirects,
             user_agent=self._user_agent,
+            deadline=request.deadline,
+            diagnostics=diagnostics,
         )
+        diagnostics["http_status"] = status
         if status in {401, 403, 407}:
             return PageReadResult(
                 url=final_url,
@@ -191,6 +212,7 @@ class HttpStaticReader:
                 fetched_at=fetched_at,
                 status=status,
                 restriction="denied",
+                diagnostics=diagnostics,
             )
         if status == 402:
             return PageReadResult(
@@ -199,6 +221,7 @@ class HttpStaticReader:
                 fetched_at=fetched_at,
                 status=status,
                 restriction="paywall",
+                diagnostics=diagnostics,
             )
         if body is None:
             return PageReadResult(
@@ -207,6 +230,7 @@ class HttpStaticReader:
                 fetched_at=fetched_at,
                 status=status,
                 restriction="too_large",
+                diagnostics=diagnostics,
             )
         if not _looks_like_html(content_type, body):
             return PageReadResult(
@@ -215,6 +239,7 @@ class HttpStaticReader:
                 fetched_at=fetched_at,
                 status=status,
                 restriction="unsupported_media",
+                diagnostics=diagnostics,
             )
         html = _decode_html(body, content_type)
         title, text, date, author = _extract_from_html(html)
@@ -230,6 +255,7 @@ class HttpStaticReader:
             restriction=restriction,
             needs_js=_needs_js(html, text) if restriction is None else False,
             status=status,
+            diagnostics=diagnostics,
         )
 
 class PlaywrightPageReader:
@@ -238,68 +264,128 @@ class PlaywrightPageReader:
     name = _READER_PLAYWRIGHT
 
     def __init__(self, *, timeout_sec: float) -> None:
-        self._timeout_ms = max(1, int(timeout_sec * 1000))
+        self._timeout_sec = timeout_sec
 
     def read(self, request: PageReadRequest) -> PageReadResult:
+        channel = os.environ.get("WEB_PAGE_READ_BROWSER_CHANNEL", "").strip().lower() or None
+        if channel not in {None, "chrome", "msedge"}:
+            raise EngineUnavailableError("WEB_PAGE_READ_BROWSER_CHANNEL 支持 chrome、msedge 或留空", diagnostics={
+                "provider": self.name, "stage": "configuration", "provider_code": "invalid_browser_channel",
+            })
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
-            raise EngineUnavailableError("未安装 playwright") from exc
+            raise EngineUnavailableError("未安装 Playwright", diagnostics={
+                "provider": self.name, "stage": "startup", "provider_code": "playwright_not_installed",
+            }) from exc
 
+        deadline = min(request.deadline or math.inf, time.monotonic() + self._timeout_sec)
         fetched_at = _now_iso()
+        stage = "startup"
         try:
             with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(headless=True)
+                browser = playwright.chromium.launch(headless=True, channel=channel, timeout=_remaining_ms(deadline))
                 try:
                     context = browser.new_context(
                         accept_downloads=False,
                         service_workers="block",
                     )
-                    context.route("**/*", _guard_playwright_route)
+                    context.route("**/*", lambda route: _guard_playwright_route(route, route.request))
                     page = context.new_page()
-                    page.set_default_timeout(self._timeout_ms)
+                    stage = "navigation"
                     response = page.goto(
                         request.url,
                         wait_until="domcontentloaded",
-                        timeout=self._timeout_ms,
+                        timeout=_remaining_ms(deadline),
                     )
-                    try:
-                        require_public_http_url(page.url)
-                    except UnsafeHttpUrlError as exc:
-                        raise FetchError(str(exc), "unsafe_url") from exc
-                    html = page.content()
-                    title = page.title()
-                    screenshot = page.screenshot() if request.want_screenshot else None
                     status = response.status if response is not None else None
-                    final_url = page.url
+                    if status is not None and status >= 400 and status not in {401, 402, 403, 407}:
+                        raise _http_status_error(status, self.name, 0)
+                    stage = "render"
+                    payload = self._read_dom(page, status, fetched_at, deadline)
+                    if request.want_screenshot and not payload.restriction:
+                        stage = "screenshot"
+                        try:
+                            screenshot = page.screenshot(timeout=_remaining_ms(deadline))
+                        except Exception as exc:
+                            diagnostics = dict(payload.diagnostics or {})
+                            diagnostics.update(stage=stage, provider_code=_browser_error_code(stage, exc))
+                            return replace(payload, diagnostics=diagnostics)
+                        payload = replace(payload, screenshot=screenshot)
+                    return payload
                 finally:
                     browser.close()
-        except EngineUnavailableError:
+        except (EngineUnavailableError, FetchError):
             raise
+        except UnsafeHttpUrlError as exc:
+            raise FetchError(str(exc), exc.error_code, {
+                "provider": self.name, "stage": stage, "provider_code": exc.error_code,
+            }) from exc
         except Exception as exc:
-            raise FetchError(f"Playwright 打开失败: {exc}") from exc
+            if stage == "startup":
+                raise EngineUnavailableError("无法启动 Playwright 浏览器", diagnostics={
+                    "provider": self.name, "stage": stage, "provider_code": "browser_unavailable",
+                }) from exc
+            # Browser exceptions can include URLs, page text and local executable paths.
+            code = _browser_error_code(stage, exc)
+            raise FetchError("Playwright 未能完成网页读取", code, {
+                "provider": self.name, "stage": stage, "provider_code": code,
+            }) from exc
 
-        extracted_title, text, date, author = _extract_from_html(html)
-        page_title = title.strip() or extracted_title
-        restriction = _detect_restriction(
-            status=status,
-            title=page_title,
-            text=text,
-            html=html,
-        )
-        return PageReadResult(
-            url=final_url,
-            renderer=self.name,
-            fetched_at=fetched_at,
-            title=page_title,
-            text=text,
-            date=date,
-            author=author,
-            screenshot=screenshot,
-            restriction=restriction,
-            needs_js=False,
-            status=status,
-        )
+    def _read_dom(self, page: Any, status: int | None, fetched_at: str, deadline: float) -> PageReadResult:
+        wait_until = min(deadline, time.monotonic() + _RENDER_WAIT_SEC)
+        diagnostics: dict[str, Any] = {"provider": self.name, "stage": "render", "retry_count": 0}
+        if status is not None:
+            diagnostics["http_status"] = status
+        url = require_public_http_url(page.url)
+        restricted_status = {401: "denied", 402: "paywall", 403: "denied", 407: "denied"}
+        if status in restricted_status:
+            return PageReadResult(url=url, renderer=self.name, fetched_at=fetched_at, status=status,
+                                  restriction=restricted_status[status], diagnostics=diagnostics)
+        max_bytes = _env_max_bytes()
+        while True:
+            if page.url != url:
+                url = require_public_http_url(page.url)
+            html = page.locator("html").evaluate(
+                "(el, limit) => { const html = el.outerHTML; return html.length > limit ? null : html; }",
+                max_bytes, timeout=_remaining_ms(deadline),
+            )
+            if html is None or len(html.encode("utf-8")) > max_bytes:
+                return PageReadResult(url=url, renderer=self.name, fetched_at=fetched_at, status=status,
+                                      restriction="too_large", diagnostics=diagnostics)
+            # noscript is an alternative for disabled JS and can remain after hydration.
+            html = re.sub(r"<noscript\b[^>]*>[\s\S]*?</noscript>", "", html, flags=re.IGNORECASE)
+            title, text, date, author = _extract_from_html(html)
+            restriction = _detect_restriction(status=status, title=title, text=text, html=html)
+            needs_js = not restriction and (len(text.strip()) < _SPA_TEXT_CHARS or bool(_JS_HINT_RE.search(text)))
+            result = PageReadResult(
+                url=url, renderer=self.name, fetched_at=fetched_at, title=title, text=text,
+                date=date, author=author, restriction=restriction, needs_js=bool(needs_js),
+                status=status, diagnostics=diagnostics,
+            )
+            if not needs_js:
+                return result
+            remaining = int((wait_until - time.monotonic()) * 1000)
+            if remaining <= 0:
+                break
+            page.wait_for_timeout(min(_RENDER_POLL_MS, remaining))
+            if time.monotonic() >= deadline:
+                break
+        diagnostics["provider_code"] = "rendered_content_missing"
+        return replace(result, restriction="js_required")
+
+
+def _browser_error_code(stage: str, exc: Exception) -> str:
+    # Playwright uses its own TimeoutError; avoid an eager dependency for static reads.
+    timeout = isinstance(exc, TimeoutError) or type(exc).__name__ == "TimeoutError"
+    return f"{stage}_timeout" if timeout else f"{stage}_failed"
+
+
+def _remaining_ms(deadline: float) -> int:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("网页读取已达到时间上限")
+    return max(1, math.ceil(remaining * 1000))
 
 
 def _guard_playwright_route(route: Any, request: Any) -> None:
@@ -329,25 +415,89 @@ def execute_open_result(
     try:
         url, result_id = _parse_target(inputs, ctx)
         extracts, unsupported, want_screenshot = _parse_extract(inputs.get("extract"))
-        request = PageReadRequest(url=url, want_screenshot=want_screenshot)
-        http_reader = _resolve_http_reader(ctx)
-        payload = http_reader.read(request)
-        payload = _maybe_render_js(payload, request, ctx)
+        fallback_for = inputs.get("fallback_for")
+        origin_hosts = _claim_alternate(fallback_for, result_id, url, ctx)
     except ReadInputError as exc:
         return _fail(str(exc), exc.error_code)
-    except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
-    except FetchError as exc:
-        return _fail(str(exc), exc.error_code)
 
-    return _to_observation(
-        payload,
-        extracts=extracts,
-        unsupported=unsupported,
-        result_id=result_id,
-        want_screenshot=want_screenshot,
-        ctx=ctx,
-    )
+    try:
+        http_reader = _resolve_http_reader(ctx)
+        request = PageReadRequest(url=url, want_screenshot=want_screenshot, deadline=time.monotonic() + _env_timeout())
+        payload = http_reader.read(request)
+        payload = _maybe_render_js(payload, request, ctx)
+        if origin_hosts and _source_host(payload.url) in origin_hosts:
+            obs = _fail("备用链接最终跳转到了原来源。", "duplicate_source")
+        else:
+            obs = _to_observation(payload, extracts=extracts, unsupported=unsupported, result_id=result_id,
+                                  want_screenshot=want_screenshot, ctx=ctx)
+    except ReadInputError as exc:
+        obs = _fail(str(exc), exc.error_code)
+    except (EngineUnavailableError, FetchError) as exc:
+        obs = _fail(str(exc), exc.error_code, exc.diagnostics)
+
+    body_requested = "正文" in extracts or not (extracts or unsupported or want_screenshot)
+    _record_page_evidence(obs, url, body_requested, fallback_for, ctx)
+    return obs
+
+
+_ALTERNATE_ERRORS = frozenset({
+    "http_not_found", "unsafe_url", "dns_resolution_failed", "network_error", "timeout",
+    "remote_disconnected", "tls_eof", "tls_certificate_failed", "tls_error", "http_server_error",
+    "rate_limited",
+})
+
+
+def _source_host(url: str) -> str:
+    host = (urllib.parse.urlsplit(url).hostname or "").rstrip(".").lower().removeprefix("www.")
+    # Wikipedia editions and their mobile hosts share a publisher.
+    return "wikipedia.org" if host.endswith(".wikipedia.org") else host
+
+
+def _claim_alternate(ref: Any, result_id: str | None, url: str, ctx: RuntimeContext | None) -> set[str]:
+    if ref is None:
+        return set()
+    pending = ctx.extras.get("_web_page_alternates", {}) if ctx else {}
+    origin_hosts = pending.get(ref) if isinstance(ref, str) else None
+    if not origin_hosts:
+        raise ReadInputError("来源补读编号无效或已经使用。", "invalid_fallback_ref")
+    registry = ctx.extras.get("_web_search_results", {}) if ctx else {}
+    if not result_id or result_id not in registry or _url_from_result_id(result_id, ctx) != url:
+        raise ReadInputError("请用已登记的独立公开 HTML 来源的 result_id 补读。", "invalid_fallback_source")
+    if _source_host(url) in origin_hosts:
+        raise ReadInputError("该链接与原页来自同一主机，请选择其他独立来源。", "invalid_fallback_source")
+    if pending.pop(ref, None) is None:
+        raise ReadInputError("来源补读编号已经使用。", "invalid_fallback_ref")
+    return origin_hosts
+
+
+def _record_page_evidence(obs: Observation, url: str, body_requested: bool,
+                          fallback_for: str | None, ctx: RuntimeContext | None) -> None:
+    result = obs.result or {}
+    diagnostics = dict(obs.diagnostics or {})
+    if not body_requested:
+        body = "not_requested"
+    elif obs.ok and not result.get("restriction") and diagnostics.get("excerpt_chars", 0) > 0:
+        body = "delivered"
+    else:
+        body = "unavailable"
+    diagnostics.update(source_role="alternate" if fallback_for else "primary", body_status=body)
+    if fallback_for:
+        diagnostics["fallback_for"] = fallback_for
+        if body == "unavailable":
+            diagnostics["next_action"] = "stop"
+    elif ctx is not None and body == "unavailable" and (obs.ok or obs.error_code in _ALTERNATE_ERRORS):
+        diagnostics["next_action"] = "try_alternate_html"
+        ref = f"page_{uuid.uuid4().hex}"
+        hosts = {_source_host(url), _source_host(result.get("url") or url)}
+        endpoint = diagnostics.get("endpoint_host")
+        if isinstance(endpoint, str):
+            hosts.add(_source_host(f"//{endpoint}"))
+        ctx.extras.setdefault("_web_page_alternates", {})[ref] = hosts
+        diagnostics["read_ref"] = ref
+        if not obs.ok:
+            obs.error = f"{obs.error}。可用已有搜索结果中另一独立来源的 result_id 补读一次。仅有搜索摘要时，请注明正文尚未核实。"
+    obs.diagnostics = diagnostics
+
 
 def _maybe_render_js(
     payload: PageReadResult,
@@ -360,16 +510,25 @@ def _maybe_render_js(
         return payload
     js_reader = _resolve_js_reader(ctx)
     if js_reader is None:
-        if need_js:
-            return replace(payload, restriction="js_required")
-        return payload
+        diagnostics = {"provider": _READER_PLAYWRIGHT, "stage": "configuration",
+                       "provider_code": "renderer_disabled", "retry_count": 0}
+        if payload.diagnostics:
+            diagnostics["attempts"] = [payload.diagnostics]
+        return replace(payload, restriction="js_required" if need_js else None, diagnostics=diagnostics)
     try:
         rendered = js_reader.read(request)
-    except (FetchError, EngineUnavailableError):
-        if need_js:
-            return replace(payload, restriction="js_required")
-        return payload
-    return rendered
+        diagnostics = dict(rendered.diagnostics or {})
+    except (FetchError, EngineUnavailableError) as exc:
+        diagnostics = dict(exc.diagnostics or {"provider": _READER_PLAYWRIGHT, "stage": "render",
+                                               "provider_code": exc.error_code})
+        if exc.error_code == "unsafe_url" or (need_js and (exc.diagnostics or {}).get("http_status", 0) >= 400):
+            if payload.diagnostics:
+                exc.diagnostics = {**diagnostics, "attempts": [payload.diagnostics, diagnostics]}
+            raise
+        rendered = replace(payload, restriction="js_required" if need_js else None)
+    if payload.diagnostics and diagnostics:
+        diagnostics = {**diagnostics, "attempts": [payload.diagnostics, diagnostics]}
+    return replace(rendered, diagnostics=diagnostics)
 
 def _parse_target(
     inputs: dict[str, Any],
@@ -395,10 +554,10 @@ def _parse_optional_url(raw: Any) -> str | None:
     text = raw.strip()
     if not text:
         return None
-    parsed = urllib.parse.urlparse(text)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ReadInputError("url 必须是 http 或 https 地址", "invalid_url")
-    return text
+    try:
+        return normalize_http_url(text)
+    except UnsafeHttpUrlError as exc:
+        raise ReadInputError(str(exc), exc.error_code) from exc
 
 def _parse_optional_result_id(raw: Any) -> str | None:
     if raw is None or raw == "":
@@ -421,11 +580,9 @@ def _url_from_result_id(result_id: str, ctx: RuntimeContext | None) -> str:
             continue
         if str(item.get("result_id", "")).strip() != result_id:
             continue
-        url = item.get("url")
-        if isinstance(url, str) and url.strip():
-            parsed = urllib.parse.urlparse(url.strip())
-            if parsed.scheme in {"http", "https"} and parsed.netloc:
-                return url.strip()
+        url = _parse_optional_url(item.get("url"))
+        if url:
+            return url
         raise ReadInputError(f"搜索结果 {result_id} 没有有效 url", "invalid_url")
     raise ReadInputError(f"找不到搜索结果 {result_id}", "unknown_result_id")
 
@@ -488,10 +645,6 @@ def _resolve_js_reader(ctx: RuntimeContext | None) -> PageReader | None:
     engine = os.environ.get("WEB_PAGE_READ_JS_ENGINE", "").strip().lower()
     if engine != _READER_PLAYWRIGHT:
         return None
-    try:
-        import playwright  # noqa: F401
-    except ImportError:
-        return None
     return PlaywrightPageReader(timeout_sec=_env_timeout())
 
 def _env_timeout() -> float:
@@ -501,7 +654,7 @@ def _env_timeout() -> float:
             value = float(raw)
         except ValueError:
             value = 0.0
-        if value > 0:
+        if math.isfinite(value) and value > 0:
             return value
     return _DEFAULT_TIMEOUT_SEC
 
@@ -523,6 +676,21 @@ def _env_user_agent() -> str:
 def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
+
+def _url_check_failure(exc: UnsafeHttpUrlError, diagnostics: dict[str, Any]) -> FetchError:
+    details = {**diagnostics, "provider": _READER_HTTP, "stage": "resolve",
+               "transport_stage": "resolve", "provider_code": exc.error_code}
+    if exc.dns_address_class:
+        details["dns_address_class"] = exc.dns_address_class
+        try:
+            ipaddress.ip_address(details.get("endpoint_host"))
+        except ValueError:
+            pass
+        else:
+            details.pop("endpoint_host", None)
+    return FetchError(str(exc), exc.error_code, details)
+
+
 def _http_get(
     url: str,
     *,
@@ -530,29 +698,58 @@ def _http_get(
     max_bytes: int,
     max_redirects: int,
     user_agent: str,
+    deadline: float | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[int, str, str, bytes | None]:
     """读取网页。连接中断或超时再试两次；HTTP 状态错误立即失败。"""
 
+    deadline = min(deadline or math.inf, time.monotonic() + timeout_sec)
+    if diagnostics is None:
+        diagnostics = {}
+    control = current_call.get()
+    if control and control.deadline is not None:
+        deadline = min(deadline, control.deadline)
+
+    def validate_target(target: str) -> str:
+        if control and (stop := control.stop_reason()):
+            raise FetchError(*stop, diagnostics=diagnostics.copy())
+        normalized = normalize_http_url(target)
+        diagnostics["endpoint_host"] = urllib.parse.urlsplit(normalized).hostname
+        return require_public_page_url(normalized)
+
     try:
-        require_public_page_url(url)
+        url = validate_target(url)
     except UnsafeHttpUrlError as exc:
-        raise FetchError(str(exc), "unsafe_url") from exc
-    last_transport: BaseException | None = None
+        raise _url_check_failure(exc, {**diagnostics, "retry_count": 0}) from exc
+    previous_error = None
     for attempt in range(_HTTP_ATTEMPTS):
+        transport_stage = "before_headers"
         request = urllib.request.Request(url, method="GET")
         request.add_header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
         request.add_header("User-Agent", user_agent)
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
-            PublicHttpRedirectHandler(max_redirects, validator=require_public_page_url),
-        )
         try:
-            with opener.open(request, timeout=timeout_sec) as response:
+            if control and (stop := control.stop_reason()):
+                raise FetchError(*stop, diagnostics=diagnostics.copy())
+            timeout = _remaining_ms(deadline) / 1000
+            # A stalled first connection must leave time for a fresh connection.
+            # Once headers arrive, the body can use the entire remaining budget.
+            if attempt == 0:
+                timeout /= 2
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
+                PublicHttpRedirectHandler(max_redirects, validator=validate_target),
+                _HeaderDeadline(min(deadline, time.monotonic() + timeout)),
+            )
+            diagnostics.update(retry_count=attempt, endpoint_host=urllib.parse.urlsplit(url).hostname)
+            if control and previous_error is not None:
+                control.record_retry(previous_error)
+            with opener.open(request, timeout=timeout) as response:
                 status = int(getattr(response, "status", 200) or 200)
                 final_url = str(response.geturl() or url)
-                require_public_page_url(final_url)
+                final_url = validate_target(final_url)
                 content_type = str(response.headers.get("Content-Type") or "")
-                body = _read_limited(response, max_bytes)
+                transport_stage = "read_body"
+                body = _read_limited(response, max_bytes, deadline)
                 return status, final_url, content_type, body
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
@@ -560,28 +757,66 @@ def _http_get(
             content_type = ""
             if exc.headers is not None:
                 content_type = str(exc.headers.get("Content-Type") or "")
-            if status in {401, 402, 403, 407}:
-                return status, final_url, content_type, b""
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-            raise FetchError(f"网页 HTTP {status}: {detail[:200]}") from exc
-        except urllib.error.URLError as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise FetchError(f"网页网络失败: {exc.reason}") from exc
+            try:
+                if status in {401, 402, 403, 407}:
+                    return status, final_url, content_type, b""
+                raise _http_status_error(status, _READER_HTTP, attempt, diagnostics) from exc
+            finally:
+                exc.close()
         except UnsafeHttpUrlError as exc:
-            raise FetchError(str(exc), "unsafe_url") from exc
-        except (TimeoutError, OSError) as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise FetchError(f"网页调用失败: {exc}") from exc
-    raise FetchError(f"网页网络失败: {last_transport}")
+            raise _url_check_failure(exc, diagnostics) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            transport_stage = getattr(cause, "page_transport_stage", transport_stage)
+            code, detail = classify_network_error(exc)
+            if code == "tls_certificate_failed" or attempt == _HTTP_ATTEMPTS - 1 or time.monotonic() >= deadline:
+                raise FetchError(f"读取网页失败：{detail}", code, {
+                    **diagnostics, "provider": _READER_HTTP, "stage": "transport", "transport_stage": transport_stage,
+                    "provider_code": code,
+                }) from exc
+            previous_error = {"endpoint_host": diagnostics["endpoint_host"], "transport_stage": transport_stage,
+                              "error_code": code, "retry_count": attempt}
+    raise AssertionError("missing HTTP attempt")
 
-def _read_limited(response: Any, max_bytes: int) -> bytes | None:
+def _http_status_error(status: int, provider: str, retry_count: int,
+                       diagnostics: dict[str, Any] | None = None) -> FetchError:
+    if status == 404:
+        code = "http_not_found"
+    elif status == 429:
+        code = "rate_limited"
+    elif 400 <= status < 500:
+        code = "http_client_error"
+    elif 500 <= status < 600:
+        code = "http_server_error"
+    else:
+        code = "http_status_error"
+    return FetchError(f"网页 HTTP {status}", code, {
+        **(diagnostics or {}), "provider": provider, "stage": "response", "http_status": status,
+        "provider_code": code, "retry_count": retry_count,
+    })
+
+
+def _read_limited(response: Any, max_bytes: int, deadline: float) -> bytes | None:
+    # HTTPResponse.length accounts for chunked encoding and bodyless statuses.
+    # Save the initial value because HTTPResponse decrements it on each read.
+    expected = getattr(response, "length", None)
+    if expected is not None and expected > max_bytes:
+        return None
+    read = getattr(response, "read1", response.read)
     chunks: list[bytes] = []
     total = 0
+    control = current_call.get()
     while True:
-        chunk = response.read(64 * 1024)
+        if control and (stop := control.stop_reason()):
+            raise FetchError(*stop)
+        remaining = _remaining_ms(deadline) / 1000
+        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.settimeout(remaining)
+        chunk = read(min(64 * 1024, max_bytes - total + 1))
         if not chunk:
+            if expected is not None and total < expected:
+                raise http.client.IncompleteRead(b"", expected - total)
             break
         total += len(chunk)
         if total > max_bytes:
@@ -700,7 +935,8 @@ def _to_observation(
     want_screenshot: bool,
     ctx: RuntimeContext | None,
 ) -> Observation:
-    excerpts = _build_excerpts(payload, extracts)
+    fields = extracts if (want_screenshot or unsupported or extracts) else ["正文"]
+    excerpts = _build_excerpts(payload, fields)
     applied: dict[str, Any] = {
         "reader": _reader_name(payload.renderer),
         "url": payload.url,
@@ -738,7 +974,11 @@ def _to_observation(
                 flags.append(_SCREENSHOT_EXTRACT)
             unsupported_shot["extract"] = flags
 
-    return Observation(ok=True, result=result, artifacts=artifacts)
+    diagnostics = dict(payload.diagnostics or {})
+    diagnostics["excerpt_chars"] = sum(
+        len(item["text"].removeprefix(_UNTRUSTED_PREFIX)) for item in excerpts if item["extract"] == "正文"
+    )
+    return Observation(ok=True, result=result, artifacts=artifacts, diagnostics=diagnostics)
 
 def _reader_name(renderer: str) -> str:
     if renderer in {_READER_HTTP, _READER_PLAYWRIGHT}:
@@ -746,9 +986,8 @@ def _reader_name(renderer: str) -> str:
     return renderer or _READER_INJECTED
 
 def _build_excerpts(payload: PageReadResult, extracts: list[str]) -> list[dict[str, str]]:
-    keys = list(extracts) if extracts else ["正文"]
     excerpts: list[dict[str, str]] = []
-    for key in keys:
+    for key in extracts:
         raw = _field_text(payload, key)
         if not raw.strip():
             continue
@@ -800,5 +1039,5 @@ def _store_screenshot(raw: bytes, ctx: RuntimeContext | None) -> str | None:
     )
     return image_id
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)

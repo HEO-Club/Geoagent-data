@@ -48,7 +48,15 @@ import {caseMetrics,selectCandidate,validPoint} from './case-metrics.mjs';
     const modelLabel=({'gpt-6.1-sol':'GPT-6.1 Sol','gpt-6.2-sol':'GPT-6.2 Sol'})[r.engine?.model]||r.engine?.model;
     $('engine-label').textContent=r.engine?`${modelLabel} · ${effort}`:'深度调查';
     $('record-meta').textContent=`#${r.id.slice(0,8)} · ${new Date(r.createdAt).toLocaleDateString('zh-CN')}`;
-    const image=r.imageUrl===`/api/runs/${r.id}/image`?r.imageUrl:null;
+    const urls=(r.imageUrls || [r.imageUrl]).filter((url,i)=>url===`/api/runs/${r.id}/${i?'images/'+(i+1):'image'}`);
+    const picker=$('case-image-select');
+    if(picker.dataset.run!==r.id){
+      picker.dataset.run=r.id;
+      picker.replaceChildren(...urls.map((_,i)=>new Option(`图 ${i+1} / ${urls.length}`,i)));
+    }
+    picker.hidden=urls.length<2;
+    picker.onchange=()=>{$('case-image').src=urls[picker.selectedIndex];};
+    const image=urls[picker.selectedIndex];
     $('case-image').hidden=!image;$('image-placeholder').hidden=!!image;if(image)$('case-image').src=image;
     const precise=candidate?.kind==='camera_point';
     $('case-title').textContent=precise?'从图像线索，抵达候选位点。':candidate?'先给出候选方位，再核验精确位置。':result?'线索已梳理，定位边界如实保留。':'沿着线索，逐步缩小范围。';

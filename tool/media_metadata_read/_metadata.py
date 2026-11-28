@@ -19,6 +19,7 @@ from PIL.ExifTags import GPS, IFD, Base
 
 from tool.contract import Observation, RuntimeContext
 from tool.runtime.image_store import ImageResolveError, resolve_image_ref
+from tool.runtime.file_io import retry_file_busy
 
 _EXIF_DEFAULT_FIELDS = (
     "datetime_original",
@@ -542,7 +543,7 @@ def _applied(
 
 def _open_still_image(path: Path) -> tuple[Image.Image, Image.Exif, str | None] | None:
     try:
-        with Image.open(path) as opened:
+        with retry_file_busy(Image.open, path) as opened:
             opened.load()
             copied = opened.copy()
             return copied, opened.getexif(), opened.format

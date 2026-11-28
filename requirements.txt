@@ -18,6 +18,12 @@ shapely
 numpy
 rasterio
 
+# geocode 海外正查和逆查（SDK 的 HTTP transport 由工具接管）
+opencage==3.5.0
+
+# Copernicus 卫星影像目录与预览共用 HTTPS 连接
+requests
+
 # solar_ephemeris：本地 NREL SPA（无 API Key）
 pvlib
 pandas

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import math
-from typing import Any
+import time
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 from tool.streetview_query._streetview import (
@@ -12,6 +13,9 @@ from tool.streetview_query._streetview import (
     ImageSearchRequest,
     _http_bytes,
 )
+
+if TYPE_CHECKING:
+    from tool.streetview_query._google_coverage import CoverageResult, GoogleCoverage
 
 _PROVIDER_GOOGLE = "google"
 _DEFAULT_META = (
@@ -28,6 +32,7 @@ _DEFAULT_WIDTH = 640
 _DEFAULT_HEIGHT = 480
 _SEARCH_RADIUS_MAX = 5000.0
 _METERS_PER_DEG_LAT = 111_320.0
+_RECENT_SEARCH_SECONDS = 60.0
 
 
 class GoogleStreetviewProvider:
@@ -49,16 +54,51 @@ class GoogleStreetviewProvider:
         self._thumb_endpoint = thumb_endpoint.rstrip("/")
         self._timeout_sec = timeout_sec
         self._user_agent = user_agent
+        self._coverage: GoogleCoverage | None = None
         self._cache: dict[str, dict[str, Any]] = {}
+        self._recent_search: tuple[tuple[float, float, float], float, dict[str, Any]] | None = None
 
     def search_images(self, request: ImageSearchRequest) -> list[dict[str, Any]]:
-        """只查 bbox 中心最近点，不扫网格。"""
+        """按请求中心和半径查找最近的 Google 全景。"""
 
-        lat = (request.bbox.south + request.bbox.north) / 2.0
-        lon = (request.bbox.west + request.bbox.east) / 2.0
-        radius = _bbox_radius_m(request.bbox)
-        record = self._lookup(lat, lon, radius)
-        return [record] if record is not None else []
+        center = request.search_center
+        radius = request.radius_m if request.radius_m is not None else _bbox_radius_m(request.bbox)
+        key = (center.lat, center.lon, max(1.0, min(_SEARCH_RADIUS_MAX, radius)))
+        if self._recent_search is not None:
+            previous, fetched_at, record = self._recent_search
+            if key == previous and time.monotonic() - fetched_at < _RECENT_SEARCH_SECONDS:
+                return [record]
+        record = self._lookup(*key)
+        if record is None:
+            return []
+        self._recent_search = (key, time.monotonic(), record)
+        return [record]
+
+    @property
+    def supports_coverage_fallback(self) -> bool:
+        return self._meta_endpoint == _DEFAULT_META
+
+    def search_coverage(self, lat: float, lon: float, radius_m: float) -> CoverageResult:
+        """Find a usable panorama ID when the ordinary lookup is unavailable."""
+
+        from tool.streetview_query._google_coverage import GoogleCoverage
+
+        if self._coverage is None:
+            self._coverage = GoogleCoverage(user_agent=self._user_agent, timeout_sec=self._timeout_sec)
+        return self._coverage.search(lat, lon, radius_m)
+
+    def resolve_opened_panorama(self, image_id: str, lat: float, lon: float) -> dict[str, Any]:
+        """Identify the same panorama before using history or road connections."""
+
+        record = self._cache.get(image_id)
+        if record is not None and "neighbors" in record and "history" in record:
+            return record
+        record = self._lookup(lat, lon, 10.0)
+        if record is None or record["id"] != image_id:
+            raise EngineUnavailableError(
+                "Google 街景无法确认当前视点的日期或道路连接", "panorama_metadata_unavailable",
+            )
+        return record
 
     def get_image(self, image_id: str) -> dict[str, Any]:
         token = image_id.strip()
@@ -147,7 +187,10 @@ class GoogleStreetviewProvider:
         if body is None:
             if code == 5 and "no images" in text.lower():
                 return None
-            raise EngineUnavailableError(f"Google 街景查询失败: {text[:160]}")
+            raise EngineUnavailableError(
+                "Google 街景查询返回服务错误", "provider_error",
+                diagnostics={"provider_code": str(code)} if type(code) is int else None,
+            )
         try:
             panoid = str(body[1][1])
             loc = body[5][0][1]
@@ -165,41 +208,47 @@ class GoogleStreetviewProvider:
             captured_at = _year_month(body[6][7])
         except (IndexError, TypeError, ValueError):
             captured_at = None
-        neighbors: list[dict[str, Any]] = []
+        # Timeline entries index the original link table, including entries that
+        # cannot be parsed. Keep the wire indexes until editions are separated.
+        linked: dict[int, dict[str, Any]] = {}
         try:
-            for item in body[5][0][3][0]:
-                nid = str(item[0][1])
-                nlat = float(item[2][0][2])
-                nlon = float(item[2][0][3])
-                neighbor = {
-                    "id": nid,
-                    "lat": nlat,
-                    "lon": nlon,
-                    "is_pano": True,
-                    "sequence": panoid,
-                }
-                neighbors.append(neighbor)
-                self._cache.setdefault(nid, dict(neighbor))
-        except (IndexError, TypeError, ValueError):
-            neighbors = []
+            links = body[5][0][3][0]
+        except (IndexError, TypeError):
+            links = None
+        for index, item in enumerate(links if isinstance(links, list) else []):
+            try:
+                nid = item[0][1]
+                lat_value, lon_value = float(item[2][0][2]), float(item[2][0][3])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if isinstance(nid, str) and nid and -90 <= lat_value <= 90 and -180 <= lon_value <= 180:
+                linked[index] = {"id": nid, "lat": lat_value, "lon": lon_value,
+                                 "is_pano": True, "sequence": panoid}
+        historical_ids: set[str] = set()
         history: list[dict[str, Any]] = []
+        linked_records: dict[str, dict[str, Any]] = {}
         try:
-            for row in body[5][0][8] or []:
-                idx = int(row[0])
-                hid = neighbors[idx]["id"] if 0 <= idx < len(neighbors) else ""
-                if not hid or len(hid) != 22 or hid.startswith(("CIHM", "CIAB", "CAoS")):
-                    continue
-                hist = {
-                    "id": hid,
-                    "lat": neighbors[idx].get("lat"),
-                    "lon": neighbors[idx].get("lon"),
-                    "captured_at": _year_month(row[1]),
-                    "is_pano": True,
-                }
+            timeline = body[5][0][8]
+        except (IndexError, TypeError):
+            timeline = None
+        for row in timeline if isinstance(timeline, list) else []:
+            if not isinstance(row, list) or not row:
+                continue
+            try:
+                edition = linked[int(row[0])]
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            hid = edition["id"]
+            if hid in historical_ids:
+                continue
+            historical_ids.add(hid)
+            if hid != panoid and len(row) > 1 and len(hid) == 22 and not hid.startswith(("CIHM", "CIAB", "CAoS")):
+                hist = {**edition, "captured_at": _year_month(row[1])}
                 history.append(hist)
-                self._cache[hid] = dict(hist)
-        except (IndexError, TypeError, ValueError):
-            history = []
+                linked_records[hid] = dict(hist)
+        neighbors = [link for link in linked.values() if link["id"] != panoid and link["id"] not in historical_ids]
+        for neighbor in neighbors:
+            linked_records.setdefault(neighbor["id"], dict(neighbor))
         record = {
             "id": panoid,
             "lat": lat,
@@ -211,7 +260,8 @@ class GoogleStreetviewProvider:
             "neighbors": neighbors,
             "history": history,
         }
-        self._cache[panoid] = record
+        linked_records[panoid] = record
+        self._cache = linked_records
         return record
 
 
@@ -244,5 +294,4 @@ def _bbox_radius_m(bbox: Any) -> float:
     lon = (bbox.west + bbox.east) / 2.0
     dlat = (bbox.north - lat) * _METERS_PER_DEG_LAT
     dlon = (bbox.east - lon) * _METERS_PER_DEG_LAT * max(abs(math.cos(math.radians(lat))), 1e-6)
-    radius = math.hypot(dlat, dlon)
-    return max(1.0, min(_SEARCH_RADIUS_MAX, radius))
+    return math.hypot(dlat, dlon)

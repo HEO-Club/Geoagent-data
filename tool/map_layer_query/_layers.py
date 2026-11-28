@@ -6,18 +6,23 @@ import base64
 import json
 import math
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from http.client import HTTPException, IncompleteRead
 from io import BytesIO
-from typing import Any, Protocol, runtime_checkable
+from struct import error as StructError
+from typing import Any, Callable, Protocol, TypeVar, runtime_checkable
 
 from PIL import Image
 
+from tool._call_control import CallControl, current_call
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.image_store import put_image
 
@@ -33,6 +38,9 @@ _TERRESTRIS_WMS_LAYERS: dict[str, str] = {
     "terrain": "SRTM30-Colored-Hillshade",
 }
 _DEFAULT_TIMEOUT_SEC = 30.0
+MAP_LAYER_TIMEOUT_MESSAGE = "地图图层查询已达到总时间预算"
+_MAP_RETRY_DELAY_SEC = 0.25
+_Decoded = TypeVar("_Decoded")
 _DEFAULT_WMS_VERSION = "1.3.0"
 _DEFAULT_WFS_VERSION = "2.0.0"
 _DEFAULT_CRS = "EPSG:4326"
@@ -110,16 +118,21 @@ _TERRESTRIS_COVERAGE_ASSUMPTION = (
 class LayerInputError(Exception):
     """area / layers / time_range 无法按合同解析。"""
 
-    def __init__(self, message: str, error_code: str) -> None:
+    def __init__(
+        self, message: str, error_code: str, *, diagnostics: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 class EngineUnavailableError(Exception):
     """真实图层服务未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable", *,
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics or {}
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -168,6 +181,11 @@ class Capabilities:
 
     layers: dict[str, str] = field(default_factory=dict)
     timed: set[str] = field(default_factory=set)
+
+@dataclass
+class _OgcLoad:
+    deadline: float
+    recovered: list[dict[str, Any]] = field(default_factory=list)
 
 @runtime_checkable
 class MapLayerProvider(Protocol):
@@ -228,26 +246,27 @@ class OgcWmsProvider:
                 "WMS 需要 bbox 或中心点加半径；纯地名请先 geocode",
                 "missing_input",
             )
-        mapping = self._resolve_mapping(request.layers)
+        state = _OgcLoad(time.monotonic() + self._timeout_sec)
+        mapping = self._resolve_mapping(request.layers, state)
         unused_time = bool(
             request.time_range
-            and any(not self._layer_has_time(wms_name) for wms_name in mapping.values())
+            and any(not self._layer_has_time(wms_name, state) for wms_name in mapping.values())
         )
         layers_out: list[dict[str, Any]] = []
         for semantic, wms_name in mapping.items():
-            png = self._get_map(wms_name, request, apply_time=not unused_time)
+            image = self._get_map(wms_name, request, state, semantic, apply_time=not unused_time)
             layers_out.append(
                 {
                     "name": semantic,
                     "provider_layer": wms_name,
                     "representation": "image",
-                    "image_png": png,
+                    "image": image,
                     "data_date": request.time_range if request.time_range and not unused_time else None,
                     "crs": request.crs,
                 }
             )
             if self._wfs_endpoint and semantic in _VECTOR_LAYERS:
-                features = self._get_feature(wms_name, request)
+                features = self._get_feature(wms_name, request, state, semantic)
                 layers_out.append(
                     {
                         "name": semantic,
@@ -270,12 +289,17 @@ class OgcWmsProvider:
         }
         if unused_time and request.time_range:
             payload["unsupported_time"] = request.time_range
+        if state.recovered:
+            diagnostics = state.recovered[-1].copy()
+            diagnostics.pop("error_code")
+            diagnostics.update(retry_count=len(state.recovered), attempts=state.recovered)
+            payload["diagnostics"] = diagnostics
         return payload
 
-    def _resolve_mapping(self, layers: tuple[str, ...]) -> dict[str, str]:
+    def _resolve_mapping(self, layers: tuple[str, ...], state: _OgcLoad) -> dict[str, str]:
         catalog = dict(self._layer_mapping)
         if not catalog and not self._strict_mapping:
-            catalog.update(self._capabilities_catalog().layers)
+            catalog.update(self._capabilities_catalog(state).layers)
         resolved: dict[str, str] = {}
         missing: list[str] = []
         for semantic in layers:
@@ -287,7 +311,9 @@ class OgcWmsProvider:
                 continue
             resolved[semantic] = mapped
         if missing:
-            raise LayerInputError(self._missing_layer_message(missing), "unsupported_layer")
+            raise LayerInputError(self._missing_layer_message(missing), "unsupported_layer", diagnostics={
+                "provider": self.name, "stage": "resolve_layer", "layer": missing[0], "retry_count": 0,
+            })
         return resolved
 
     def _missing_layer_message(self, missing: list[str]) -> str:
@@ -312,7 +338,7 @@ class OgcWmsProvider:
                 return wms_name
         return None
 
-    def _capabilities_catalog(self) -> Capabilities:
+    def _capabilities_catalog(self, state: _OgcLoad) -> Capabilities:
         if self._capabilities is not None:
             return self._capabilities
         params = {
@@ -320,19 +346,19 @@ class OgcWmsProvider:
             "REQUEST": "GetCapabilities",
             "VERSION": self._wms_version,
         }
-        raw = self._http(self._wms_endpoint, params, error_prefix="WMS GetCapabilities")
-        caps = _parse_capabilities(raw)
+        caps = self._http(self._wms_endpoint, params, state, "get_capabilities", _parse_capabilities)
         self._capabilities = caps
         return caps
 
-    def _layer_has_time(self, wms_name: str) -> bool:
+    def _layer_has_time(self, wms_name: str, state: _OgcLoad) -> bool:
         if not self._supports_time:
             return False
         if self._layer_mapping and self._capabilities is None:
             return True
-        return wms_name in self._capabilities_catalog().timed
+        return wms_name in self._capabilities_catalog(state).timed
 
-    def _get_map(self, wms_name: str, request: LayerRequest, *, apply_time: bool) -> bytes:
+    def _get_map(self, wms_name: str, request: LayerRequest, state: _OgcLoad,
+                 semantic: str, *, apply_time: bool) -> Image.Image:
         assert request.bbox is not None
         params: dict[str, str] = {
             "SERVICE": "WMS",
@@ -352,12 +378,9 @@ class OgcWmsProvider:
             params["SRS"] = request.crs
         if apply_time and request.time_range:
             params["TIME"] = request.time_range
-        raw = self._http(self._wms_endpoint, params, error_prefix="WMS GetMap")
-        if _looks_like_xml(raw):
-            raise EngineUnavailableError(_xml_exception_message(raw, "WMS GetMap"))
-        return raw
+        return self._http(self._wms_endpoint, params, state, "get_map", _decode_map, semantic)
 
-    def _get_feature(self, wms_name: str, request: LayerRequest) -> dict[str, Any]:
+    def _get_feature(self, wms_name: str, request: LayerRequest, state: _OgcLoad, semantic: str) -> dict[str, Any]:
         assert self._wfs_endpoint is not None
         assert request.bbox is not None
         type_name = wms_name
@@ -375,21 +398,13 @@ class OgcWmsProvider:
         else:
             params["TYPENAME"] = type_name
             params["MAXFEATURES"] = str(request.max_features)
-        raw = self._http(self._wfs_endpoint, params, error_prefix="WFS GetFeature")
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            if _looks_like_xml(raw):
-                raise EngineUnavailableError(_xml_exception_message(raw, "WFS GetFeature")) from exc
-            raise EngineUnavailableError(f"WFS GetFeature 回执不是 JSON: {exc}") from exc
-        if not isinstance(payload, dict):
-            raise EngineUnavailableError("WFS GetFeature 回执不是 JSON 对象")
-        return payload
+        return self._http(self._wfs_endpoint, params, state, "get_feature", _decode_features, semantic)
 
     def _wfs_layer_name(self, semantic: str, wms_name: str) -> str:
         return self._wfs_mapping.get(semantic) or wms_name
 
-    def _http(self, endpoint: str, params: dict[str, str], *, error_prefix: str) -> bytes:
+    def _http(self, endpoint: str, params: dict[str, str], state: _OgcLoad, stage: str,
+              decode: Callable[[bytes], _Decoded], layer: str | None = None) -> _Decoded:
         url = _append_query(endpoint, urllib.parse.urlencode(params))
         request = urllib.request.Request(url, method="GET")
         request.add_header("Accept", "*/*")
@@ -397,17 +412,136 @@ class OgcWmsProvider:
         if self._user and self._password:
             token = base64.b64encode(f"{self._user}:{self._password}".encode()).decode("ascii")
             request.add_header("Authorization", f"Basic {token}")
-        try:
-            with urllib.request.urlopen(request, timeout=self._timeout_sec) as response:
-                return bytes(response.read())
-        except urllib.error.HTTPError as exc:
-            detail = exc.read()[:200] if exc.fp else b""
-            text = detail.decode("utf-8", errors="replace")
-            raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}: {text}") from exc
-        except urllib.error.URLError as exc:
-            raise EngineUnavailableError(f"{error_prefix} 网络失败: {exc.reason}") from exc
-        except (TimeoutError, OSError) as exc:
-            raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
+        prefix = f"{params['SERVICE']} {params['REQUEST']}"
+        diagnostics: dict[str, Any] = {
+            "provider": self.name, "stage": stage, "endpoint_host": urllib.parse.urlsplit(endpoint).hostname,
+            "retry_count": 0, "transport_stage": "before_headers",
+        }
+        if layer:
+            diagnostics["layer"] = layer
+        control = current_call.get()
+        deadline = state.deadline
+        if control and control.deadline is not None:
+            deadline = min(deadline, control.deadline)
+
+        def remaining() -> float:
+            seconds = deadline - time.monotonic()
+            stop = control.stop_reason() if control else None
+            if stop or seconds <= 0:
+                message, code = stop or (MAP_LAYER_TIMEOUT_MESSAGE, "timeout")
+                raise EngineUnavailableError(message, code, diagnostics=diagnostics.copy())
+            return seconds
+
+        first_failure = None
+        for attempt in (0, 1):
+            timeout = remaining()
+            diagnostics.update(retry_count=attempt, transport_stage="before_headers")
+            if control:
+                control.progress_diagnostics = diagnostics.copy()
+                if first_failure is not None:
+                    control.record_retry(first_failure)
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    diagnostics["transport_stage"] = "read_body"
+                    if control:
+                        control.progress_diagnostics = diagnostics.copy()
+                    raw = _read_ogc_response(response, remaining)
+                result = decode(raw)
+                remaining()
+                if first_failure:
+                    state.recovered.append(first_failure)
+                return result
+            except urllib.error.HTTPError as exc:
+                exc.close()
+                raise EngineUnavailableError(f"{prefix} HTTP {exc.code}", "provider_error",
+                                            diagnostics={**diagnostics, "http_status": exc.code}) from None
+            except (OSError, HTTPException) as exc:
+                remaining()
+                code, message = classify_network_error(exc)
+                if attempt or code not in {"tls_eof", "remote_disconnected"}:
+                    raise EngineUnavailableError(f"{prefix}：{message}", code, diagnostics=diagnostics.copy()) from None
+                first_failure = {**diagnostics, "error_code": code}
+                diagnostics["attempts"] = [first_failure]
+                if control:
+                    control.progress_diagnostics = diagnostics.copy()
+            except EngineUnavailableError as exc:
+                exc.diagnostics.update(diagnostics)
+                raise
+
+            delay = min(_MAP_RETRY_DELAY_SEC, remaining())
+            if control:
+                control.cancelled.wait(delay)
+            else:
+                time.sleep(delay)
+
+
+def _read_ogc_response(response: Any, remaining: Callable[[], float]) -> bytes:
+    expected = getattr(response, "length", None)
+    # HTTPResponse.read1 performs at most one buffered read; recheck the common
+    # budget between chunks so that a slow stream cannot reset its timeout.
+    if hasattr(response, "read1"):
+        body = bytearray()
+        while True:
+            timeout = remaining()
+            sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+            if sock is not None:
+                sock.settimeout(timeout)
+            chunk = response.read1(65536)
+            if not chunk:
+                break
+            body.extend(chunk)
+    else:
+        body = response.read()
+    if expected is not None and len(body) < expected:
+        raise IncompleteRead(b"", expected - len(body))
+    remaining()
+    return bytes(body)
+
+
+def _decode_map(raw: bytes) -> Image.Image:
+    if _looks_like_xml(raw):
+        _parse_ogc_xml(raw, "WMS GetMap")
+    signature = b"\x89PNG\r\n\x1a\n"
+    if len(raw) >= 4 and len(raw) < len(signature) and signature.startswith(raw):
+        raise IncompleteRead(b"", len(signature) - len(raw))
+    if not raw.startswith(signature):
+        raise EngineUnavailableError("WMS GetMap 回执不是 PNG 图像", "invalid_response")
+    # Pillow can display a truncated PNG if all pixel data preceded the cut.
+    # Walk chunk lengths to require the complete IEND even for a chunked HTTP response.
+    offset = 8
+    while offset + 12 <= len(raw):
+        size = int.from_bytes(raw[offset:offset + 4], "big")
+        kind = raw[offset + 4:offset + 8]
+        offset += size + 12
+        if offset > len(raw):
+            raise IncompleteRead(b"", offset - len(raw))
+        if kind == b"IEND":
+            break
+    else:
+        raise IncompleteRead(b"")
+    try:
+        image = Image.open(BytesIO(raw))
+        image.load()
+        return image
+    except (OSError, SyntaxError, ValueError, StructError, Image.DecompressionBombError):
+        raise EngineUnavailableError("WMS GetMap 回执的 PNG 图像无法解码", "invalid_response") from None
+
+
+def _decode_features(raw: bytes) -> dict[str, Any]:
+    if _looks_like_xml(raw):
+        _parse_ogc_xml(raw, "WFS GetFeature")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise EngineUnavailableError("WFS GetFeature 回执不是 JSON", "invalid_response") from None
+    if not isinstance(payload, dict):
+        raise EngineUnavailableError("WFS GetFeature 回执不是 JSON 对象", "invalid_response")
+    return payload
+
+def map_layer_timeout_sec() -> float:
+    _load_dotenv()
+    return _env_timeout("MAP_LAYER_TIMEOUT_SEC")
+
 
 def execute_load_layer(
     *,
@@ -415,9 +549,20 @@ def execute_load_layer(
     inputs: dict[str, Any],
     ctx: RuntimeContext | None = None,
 ) -> Observation:
-    """按范围加载地图图层。默认 terrestris 只出 roads/terrain 图片；当前不支持时间轴、历史地图和 WFS。"""
+    """按范围加载图层，地名解析和各图层的请求共用一次调用的时间预算。"""
 
+    parent = current_call.get()
+    deadline = time.monotonic() + map_layer_timeout_sec()
+    if parent and parent.deadline is not None and parent.deadline <= deadline:
+        control = parent
+    else:
+        control = CallControl(deadline=deadline, timeout_message=MAP_LAYER_TIMEOUT_MESSAGE)
+        if parent:
+            control.cancelled = parent.cancelled
+    token = current_call.set(control)
     try:
+        if reason := control.stop_reason():
+            return _fail(*reason)
         inputs = declared_inputs(inputs, "area", "layers", "time_range", "provider")
         _reject_unsupported_provider(inputs.get("provider"))
         layers = _parse_layers(inputs.get("layers"))
@@ -437,6 +582,7 @@ def execute_load_layer(
         time_range = _parse_time_range(inputs.get("time_range"))
         bbox = _bbox_from_area(area)
         if bbox is None and area.text:
+            control.progress_diagnostics = {"stage": "scope_geocode", "retry_count": 0}
             point, geocoded_bbox, geocode_applied = _geocode_place_name(
                 area.text,
                 ctx=ctx,
@@ -457,7 +603,10 @@ def execute_load_layer(
                 bbox=bbox,
                 applied=applied_area,
             )
+        if reason := control.stop_reason():
+            return _fail(*reason, diagnostics=control.progress_diagnostics)
         provider = _resolve_provider(ctx)
+        control.progress_diagnostics = {"provider": _provider_name(provider), "stage": "load_layer", "retry_count": 0}
         if bbox is None and _is_ogc_provider(provider):
             raise LayerInputError(
                 "WMS 需要 bbox 或中心点加半径；纯地名请先 geocode",
@@ -477,11 +626,20 @@ def execute_load_layer(
             max_features=max_features,
         )
         payload = provider.load(request)
-        return _ok(payload, request=request, area=area, ctx=ctx, provider=provider)
-    except LayerInputError as exc:
-        return _fail(str(exc), exc.error_code)
-    except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        if reason := control.stop_reason():
+            return _fail(*reason, diagnostics=control.progress_diagnostics)
+        progress = control.progress_diagnostics.copy()
+        progress.update(payload.get("diagnostics") or {})
+        progress.pop("transport_stage", None)
+        control.progress_diagnostics = {**progress, "stage": "prepare_result"}
+        observation = _ok(payload, request=request, area=area, ctx=ctx, provider=provider)
+        if reason := control.stop_reason():
+            return _fail(*reason, diagnostics=control.progress_diagnostics)
+        return observation
+    except (LayerInputError, EngineUnavailableError) as exc:
+        return _fail(str(exc), exc.error_code, diagnostics=exc.diagnostics)
+    finally:
+        current_call.reset(token)
 
 def _ok(
     payload: dict[str, Any],
@@ -567,7 +725,8 @@ def _ok(
     if image_ids:
         artifacts["image_ids"] = image_ids
         artifacts["images"] = image_paths
-    return Observation(ok=True, result=_strip_forbidden(result), artifacts=artifacts)
+    return Observation(ok=True, result=_strip_forbidden(result), artifacts=artifacts,
+                       diagnostics=payload.get("diagnostics"))
 
 def _normalize_layer(
     item: dict[str, Any],
@@ -616,20 +775,30 @@ def _store_layer_image(
     name: str,
     ctx: RuntimeContext | None,
 ) -> tuple[str | None, str | None]:
+    if control := current_call.get():
+        control.progress_diagnostics = {**control.progress_diagnostics, "stage": "image_delivery", "layer": name}
     image = item.get("image")
     png = item.get("image_png")
     pil: Image.Image | None = None
     if isinstance(image, Image.Image):
         pil = image
     elif isinstance(png, (bytes, bytearray)):
-        pil = Image.open(BytesIO(bytes(png)))
-        pil.load()
+        try:
+            pil = Image.open(BytesIO(bytes(png)))
+            pil.load()
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+            raise EngineUnavailableError("地图图层的图片无法解码", "invalid_response",
+                                         diagnostics={"stage": "decode_image", "layer": name}) from exc
     if pil is None:
         existing = item.get("image_id")
         if isinstance(existing, str) and existing.strip():
             return existing.strip(), None
         raise EngineUnavailableError(f"图层 {name} 缺少图片数据")
-    image_id, path = put_image(pil, source_id=name, suffix="png", ctx=ctx)
+    try:
+        image_id, path = put_image(pil, source_id=name, suffix="png", ctx=ctx)
+    except OSError as exc:
+        diagnostics = control.progress_diagnostics if control else {"stage": "image_delivery", "layer": name}
+        raise EngineUnavailableError("地图图层图片写入失败", "image_delivery_failed", diagnostics=diagnostics) from exc
     return image_id, str(path)
 
 def _truncate_features(raw: Any, limit: int) -> tuple[Any, int]:
@@ -759,9 +928,10 @@ def _geocode_place_name(
     if not observation.ok:
         code = observation.error_code or "engine_unavailable"
         message = observation.error or "内部 geocode 失败"
+        diagnostics = {**(observation.diagnostics or {}), "stage": "scope_geocode"}
         if code in {"missing_input", "invalid_input", "no_result"}:
-            raise LayerInputError(message, code)
-        raise EngineUnavailableError(message, code)
+            raise LayerInputError(message, code, diagnostics=diagnostics)
+        raise EngineUnavailableError(message, code, diagnostics=diagnostics)
     result = observation.result if isinstance(observation.result, dict) else {}
     rows = result.get("candidates") or result.get("results") or []
     first = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
@@ -917,7 +1087,6 @@ def _resolve_provider(ctx: RuntimeContext | None) -> MapLayerProvider:
         if not isinstance(injected, MapLayerProvider):
             raise EngineUnavailableError("map_layer_query_provider 必须提供 load(request)")
         return injected
-    _load_dotenv()
     if not _allow_real_api():
         raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实图层 API")
     name = _env_value("MAP_LAYER_PROVIDER", _PROVIDER_TERRESTRIS).lower()
@@ -1045,15 +1214,14 @@ def _parse_timeout(raw: str, default: float) -> float:
             value = float(raw)
         except ValueError:
             value = 0.0
-        if value > 0:
+        if math.isfinite(value) and value > 0:
             return value
     return default
 
 def _parse_capabilities(raw: bytes) -> Capabilities:
-    try:
-        root = ET.fromstring(raw)
-    except ET.ParseError as exc:
-        raise EngineUnavailableError(f"WMS GetCapabilities 不是合法 XML: {exc}") from exc
+    root = _parse_ogc_xml(raw, "WMS GetCapabilities")
+    if _local_tag(root.tag) not in {"WMS_Capabilities", "WMT_MS_Capabilities"}:
+        raise EngineUnavailableError("WMS GetCapabilities 未返回服务目录", "invalid_response")
     caps = Capabilities()
     for layer in root.iter():
         if _local_tag(layer.tag) != "Layer":
@@ -1094,15 +1262,16 @@ def _looks_like_xml(raw: bytes) -> bool:
     stripped = raw.lstrip()
     return stripped.startswith(b"<?xml") or stripped.startswith(b"<")
 
-def _xml_exception_message(raw: bytes, prefix: str) -> str:
+def _parse_ogc_xml(raw: bytes, prefix: str) -> ET.Element:
     try:
         root = ET.fromstring(raw)
-        text = "".join(root.itertext()).strip()
-        if text:
-            return f"{prefix} 失败: {text[:200]}"
-    except ET.ParseError:
-        pass
-    return f"{prefix} 返回了 XML 异常"
+    except (ET.ParseError, ValueError, LookupError):
+        raise EngineUnavailableError(f"{prefix} 返回无效 XML", "invalid_response") from None
+    if _local_tag(root.tag) in {"ServiceExceptionReport", "ServiceException", "ExceptionReport", "Exception"}:
+        if any((node.get("code") or node.get("exceptionCode")) == "LayerNotDefined" for node in root.iter()):
+            raise EngineUnavailableError(f"{prefix} 不支持所请求的图层", "unsupported_layer")
+        raise EngineUnavailableError(f"{prefix} 服务返回 OGC 异常", "provider_error")
+    return root
 
 def _append_query(endpoint: str, query: str) -> str:
     separator = "&" if urllib.parse.urlparse(endpoint).query else "?"
@@ -1162,5 +1331,5 @@ def _strip_forbidden(value: Any) -> Any:
         return [_strip_forbidden(item) for item in value]
     return value
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, *, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)

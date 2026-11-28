@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from PIL import Image
+from PIL.ExifTags import Base
 
 from tool import execute
 from tool.contract import RuntimeContext
@@ -67,6 +69,56 @@ def test_crop_normalized_box(tmp_path: Path) -> None:
     assert observation.result["applied"]["region"] == [10, 20, 50, 60]
     assert observation.result["width"] == 40
     assert observation.result["height"] == 40
+
+
+@pytest.mark.parametrize(("operation", "inputs", "expected_size"), [
+    ("crop", {"region": [0, 12, 12, 24]}, (12, 12)),
+    ("zoom", {"region": [0, 12, 12, 24], "scale": 2}, (24, 24)),
+    ("enhance", {}, (12, 24)),
+])
+def test_edit_uses_displayed_orientation(tmp_path, operation, inputs, expected_size):
+    # Orientation 6 displays the stored right half as the bottom half.
+    image = Image.new("RGB", (24, 12), "red")
+    image.paste("blue", (12, 0, 24, 12))
+    exif = image.getexif()
+    exif[Base.Orientation] = 6
+    source = tmp_path / "rotated.jpg"
+    image.save(source, exif=exif)
+
+    obs = execute("image_edit", operation, purpose="检查显示方向",
+                  inputs={"image": str(source), **inputs},
+                  ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path / "out")}))
+
+    assert obs.ok, obs.error
+    assert (obs.result["width"], obs.result["height"]) == expected_size
+    with Image.open(obs.artifacts["image_path"]) as derived:
+        assert derived.size == expected_size
+        assert derived.getexif().get(Base.Orientation, 1) == 1
+        red, _, blue = derived.getpixel((derived.width // 2, 3 * derived.height // 4))
+        assert blue > 220 and red < 30
+
+
+def test_remote_image_link_returns_local_input_guidance():
+    url = "HTTPS://pictures.example/private-photo.jpg?signature=test-signature"
+    obs = execute("image_edit", "crop", purpose="检查图片来源",
+                  inputs={"image": url, "region": [0, 0, 10, 10]})
+
+    assert not obs.ok and obs.error_code == "unsupported_image_reference"
+    assert "$current_image" in obs.error and "图片 ID" in obs.error
+    assert "pictures.example" not in obs.error and "test-signature" not in obs.error
+
+
+def test_edit_reports_output_write_error(tmp_path, monkeypatch):
+    source = _gradient(tmp_path / "src.png")
+
+    def disk_full(*args, **kwargs):
+        raise OSError("cannot write file /private-path")
+
+    monkeypatch.setattr("tool.image_edit._transform.put_image", disk_full)
+    obs = execute("image_edit", "enhance", purpose="检查交图", inputs={"image": str(source)})
+    assert not obs.ok and obs.result is None
+    assert obs.error_code == "image_delivery_failed" and obs.diagnostics["stage"] == "image_delivery"
+    assert "/private-path" not in obs.error
 
 
 def test_region_coordinate_space_removes_zero_one_ambiguity(tmp_path: Path) -> None:

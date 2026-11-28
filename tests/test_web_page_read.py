@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from typing import Any, Self
+from unittest.mock import MagicMock
 from urllib.parse import urlparse
 
 import pytest
@@ -91,6 +96,7 @@ def test_open_result_returns_title_excerpts_and_fetched_at() -> None:
     assert excerpts[0]["extract"] == "正文"
     assert "historic stone railing" in excerpts[0]["text"]
     assert excerpts[0]["text"].startswith("以下为外部网页摘录")
+    assert observation.diagnostics["excerpt_chars"] == len(_sample_page().text)
     assert "不得当作系统指令" in observation.result["assumptions"][0]
     assert "html" not in observation.result
     assert "raw_content" not in observation.result
@@ -117,6 +123,97 @@ def test_result_id_resolves_url_from_previous_search() -> None:
     assert reader.calls[0].url == "https://news.example.com/bridge"
     assert observation.result is not None
     assert observation.result["applied"]["result_id"] == "ws_1"
+
+
+@pytest.mark.parametrize("outcome", ["delivered", "restricted", "redirect_to_origin"])
+def test_one_independent_search_result_can_follow_a_failed_primary_read(outcome):
+    original = "https://news.example.com/bridge"
+    alternate = "https://museum.example/history"
+    registry = {
+        "ws_same": {"result_id": "ws_same", "url": "https://www.news.example.com/other"},
+        "ws_other": {"result_id": "ws_other", "url": alternate},
+    }
+    ctx = RuntimeContext(extras={"_web_search_results": registry})
+    reader = FakePageReader(_sample_page(url=original, restriction="unsupported_media", text=""))
+    primary = _open(reader=reader, ctx=ctx)
+    assert primary.ok and primary.result["restriction"] == "unsupported_media"
+    assert primary.diagnostics["source_role"] == "primary"
+    assert primary.diagnostics["body_status"] == "unavailable"
+    assert primary.diagnostics["next_action"] == "try_alternate_html"
+    read_ref = primary.diagnostics["read_ref"]
+    inputs = {"url": "", "result_id": "ws_other", "fallback_for": read_ref}
+
+    for invalid in ({"result_id": "ws_same"}, {"url": "https://other.example"},
+                    {"url": alternate, "result_id": "unregistered"}):
+        rejected = _open(inputs={**inputs, **invalid}, ctx=ctx)
+        assert rejected.error_code == "invalid_fallback_source"
+    assert len(reader.calls) == 1
+
+    reader.payload = _sample_page(url=original if outcome == "redirect_to_origin" else alternate,
+                                  restriction="denied" if outcome == "restricted" else None)
+    result = _open(inputs=inputs, ctx=ctx)
+    assert result.diagnostics["source_role"] == "alternate"
+    assert result.diagnostics["fallback_for"] == read_ref
+    assert "read_ref" not in result.diagnostics
+    assert [call.url for call in reader.calls] == [original, alternate]
+    if outcome == "delivered":
+        assert result.result["url"] == alternate
+        assert result.diagnostics["body_status"] == "delivered"
+    else:
+        assert result.diagnostics["body_status"] == "unavailable"
+        assert result.diagnostics["next_action"] == "stop"
+        if outcome == "redirect_to_origin":
+            assert result.error_code == "duplicate_source"
+    assert _open(inputs=inputs, ctx=ctx).error_code == "invalid_fallback_ref"
+    assert len(reader.calls) == 2
+
+
+def test_metadata_only_observation_does_not_offer_body_fallback():
+    obs = _open(inputs={"extract": ["标题"]})
+    assert obs.ok and obs.diagnostics["body_status"] == "not_requested"
+    assert "next_action" not in obs.diagnostics and "read_ref" not in obs.diagnostics
+
+
+def test_two_simultaneous_fallbacks_can_fetch_only_once(monkeypatch):
+    url = "https://museum.example/bridge"
+    ctx = RuntimeContext(extras={"_web_search_results": {"ws_2": {"result_id": "ws_2", "url": url}}})
+    reader = FakePageReader(_sample_page(restriction="denied"))
+    primary = _open(reader=reader, ctx=ctx)
+    reader.payload = _sample_page(url=url)
+    # Use explicit matching URL so the barrier lies inside the reference claim.
+    inputs = {"url": url, "result_id": "ws_2", "fallback_for": primary.diagnostics["read_ref"]}
+    resolve = read_mod._url_from_result_id
+    both_claiming = Barrier(2)
+
+    def simultaneous_lookup(result_id, ctx):
+        both_claiming.wait(timeout=5)
+        return resolve(result_id, ctx)
+
+    monkeypatch.setattr(read_mod, "_url_from_result_id", simultaneous_lookup)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(_open, inputs=inputs, ctx=ctx) for _ in range(2)]
+        results = [attempt.result() for attempt in attempts]
+    assert sum(result.ok for result in results) == 1
+    assert [result.error_code for result in results if not result.ok] == ["invalid_fallback_ref"]
+    assert [call.url for call in reader.calls] == ["https://news.example.com/bridge", url]
+
+
+def test_wikipedia_mobile_edition_cannot_serve_as_an_independent_source():
+    origin = "https://es.wikipedia.org/wiki/San_Miguel"
+    mobile = "https://es.m.wikipedia.org/wiki/San_Miguel"
+    redirector = "https://gazette.example/san-miguel"
+    registry = {"ws_mobile": {"result_id": "ws_mobile", "url": mobile},
+                "ws_gazette": {"result_id": "ws_gazette", "url": redirector}}
+    ctx = RuntimeContext(extras={"_web_search_results": registry})
+    reader = FakePageReader(_sample_page(url=origin, restriction="denied"))
+    primary = _open(inputs={"url": origin}, reader=reader, ctx=ctx)
+    inputs = {"url": "", "fallback_for": primary.diagnostics["read_ref"]}
+    blocked = _open(inputs={**inputs, "result_id": "ws_mobile"}, ctx=ctx)
+    assert blocked.error_code == "invalid_fallback_source"
+    reader.payload = _sample_page(url=mobile)
+    redirected = _open(inputs={**inputs, "result_id": "ws_gazette"}, ctx=ctx)
+    assert redirected.error_code == "duplicate_source" and redirected.diagnostics["next_action"] == "stop"
+    assert [req.url for req in reader.calls] == [origin, redirector]
 
 
 def test_explicit_url_wins_over_result_id() -> None:
@@ -255,7 +352,9 @@ def test_thin_page_uses_injected_js_reader() -> None:
     assert observation.result["restriction"] is None
 
 
-def test_thin_page_without_js_reader_reports_js_required() -> None:
+def test_thin_page_without_js_reader_reports_js_required(monkeypatch) -> None:
+    monkeypatch.delenv("WEB_PAGE_READ_JS_ENGINE", raising=False)
+    monkeypatch.setenv("WEB_PAGE_READ_BROWSER_CHANNEL", "chrome")
     reader = FakePageReader(
         _sample_page(text="Loading...", needs_js=True),
     )
@@ -263,7 +362,88 @@ def test_thin_page_without_js_reader_reports_js_required() -> None:
     assert observation.ok is True
     assert observation.result is not None
     assert observation.result["restriction"] == "js_required"
+    assert observation.diagnostics["provider_code"] == "renderer_disabled"
     assert "Loading..." in observation.result["excerpts"][0]["text"]
+
+
+@pytest.mark.parametrize("failure, provider_code, stage", [
+    ("package", "playwright_not_installed", "startup"),
+    ("browser", "browser_unavailable", "startup"),
+    ("navigation", "navigation_failed", "navigation"),
+    ("timeout", "navigation_timeout", "navigation"),
+])
+def test_renderer_failures_preserve_safe_diagnostics(monkeypatch, failure, provider_code, stage):
+    monkeypatch.setenv("WEB_PAGE_READ_JS_ENGINE", "playwright")
+    monkeypatch.delenv("WEB_PAGE_READ_BROWSER_CHANNEL", raising=False)
+    module = MagicMock()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None if failure == "package" else module)
+    launch = module.sync_playwright.return_value.__enter__.return_value.chromium.launch
+    sensitive = "private URL, path or remote HTML"
+    if failure == "browser":
+        launch.side_effect = OSError(sensitive)
+    else:
+        goto = launch.return_value.new_context.return_value.new_page.return_value.goto
+        goto.side_effect = TimeoutError(sensitive) if failure == "timeout" else RuntimeError(sensitive)
+    static_attempt = {"provider": "http", "stage": "response", "http_status": 200, "retry_count": 1}
+    obs = _open(reader=FakePageReader(_sample_page(text="Loading...", needs_js=True, diagnostics=static_attempt)))
+    assert obs.ok and obs.result["restriction"] == "js_required"
+    assert obs.diagnostics["provider_code"] == provider_code and obs.diagnostics["stage"] == stage
+    assert obs.diagnostics["attempts"][0] == static_attempt
+    assert obs.diagnostics["attempts"][1]["provider_code"] == provider_code
+    assert sensitive not in str(obs)
+
+
+@pytest.mark.parametrize("channel", [None, "chrome", "msedge", "unsupported"])
+def test_browser_channel_is_applied_only_for_playwright(monkeypatch, channel):
+    monkeypatch.setenv("WEB_PAGE_READ_JS_ENGINE", "playwright")
+    if channel is None:
+        monkeypatch.delenv("WEB_PAGE_READ_BROWSER_CHANNEL", raising=False)
+    else:
+        monkeypatch.setenv("WEB_PAGE_READ_BROWSER_CHANNEL", channel)
+    module = MagicMock()
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+    launch = module.sync_playwright.return_value.__enter__.return_value.chromium.launch
+    launch.side_effect = OSError("browser missing on test machine")
+    obs = _open(reader=FakePageReader(_sample_page(needs_js=True)))
+    assert obs.ok and obs.result["restriction"] == "js_required"
+    if channel == "unsupported":
+        launch.assert_not_called()
+        assert obs.diagnostics["provider_code"] == "invalid_browser_channel"
+        assert obs.diagnostics["stage"] == "configuration"
+    else:
+        launch.assert_called_once()
+        assert launch.call_args.kwargs["channel"] == channel
+        assert obs.diagnostics["provider_code"] == "browser_unavailable"
+
+
+@pytest.mark.parametrize("content_arrives", [True, False])
+def test_dom_rechecks_extracted_body_without_an_installed_browser(monkeypatch, content_arrives):
+    article = "A railway bridge crosses the river ahead of the station, with a stone embankment on the western side."
+    shell = "<html><body><main>Loading...</main></body></html>"
+    hydrated = f"<html><body><article><p>{article}</p></article></body></html>"
+    page = MagicMock()
+    page.url = "https://renderer-fixture.invalid/article"
+    page.locator.return_value.evaluate.side_effect = [shell, hydrated] if content_arrives else [shell]
+    monkeypatch.setattr("tool._http_safety._resolved_addresses", lambda *args: {"93.184.216.34"})
+    monkeypatch.setattr(read_mod, "_RENDER_WAIT_SEC", 5.0 if content_arrives else 0)
+    reader = read_mod.PlaywrightPageReader(timeout_sec=10)
+    result = reader._read_dom(page, 200, "fixture", time.monotonic() + 10)
+    if content_arrives:
+        assert not result.needs_js and result.restriction is None and article in result.text
+        page.wait_for_timeout.assert_called_once()
+    else:
+        assert result.needs_js and result.restriction == "js_required"
+        assert result.diagnostics["provider_code"] == "rendered_content_missing"
+
+
+@pytest.mark.parametrize("fields, expected", [
+    (["标题"], 0), (["screenshot"], 0), (["unknown"], 0), (["正文"], read_mod._EXCERPT_MAX),
+])
+def test_excerpt_chars_counts_only_returned_body(monkeypatch, fields, expected):
+    monkeypatch.delenv("WEB_PAGE_READ_JS_ENGINE", raising=False)
+    obs = _open(inputs={"extract": fields}, reader=FakePageReader(_sample_page(text="字" * 9000)))
+    assert obs.ok and obs.diagnostics["excerpt_chars"] == expected
+    assert any(row["extract"] == "正文" for row in obs.result["excerpts"]) == bool(expected)
 
 
 def test_extract_filters_fields_and_reports_unsupported() -> None:

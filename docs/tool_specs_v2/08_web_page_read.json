@@ -2,7 +2,7 @@
   "schema_version": "geoagent_tool_implementation_spec_v1",
   "ordinal": 8,
   "research_date": "2026-08-31",
-  "research_status": "design_researched_not_runtime_implemented",
+  "research_status": "runtime_implemented_http_live_verified",
   "catalog_source": "canonical_tool_catalog_v2.json",
   "canonical_tool": {
     "canonical": {
@@ -42,7 +42,7 @@
                 "type": "string",
                 "required": false,
                 "requirement_level": "optional",
-                "description": "前一步搜索结果 ID。",
+                "description": "本次会话中网页搜索返回的结果 ID。",
                 "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 result_id；来源没有时不得编造。",
                 "context_sources": [],
                 "context_default": null,
@@ -70,6 +70,22 @@
                   "抽取项",
                   "字段"
                 ],
+                "allowed_values": [],
+                "item_type": null,
+                "minimum": null,
+                "maximum": null,
+                "example": null
+              },
+              {
+                "name": "fallback_for",
+                "type": "string",
+                "required": false,
+                "requirement_level": "optional",
+                "description": "补读同一线索的独立公开来源时，传原页回执中的 read_ref，并用 result_id 指定另一来源。每个原页最多补读一次。",
+                "acquisition_hint": "仅在原页回执建议换来源时使用其 read_ref 原值。优先从已有搜索结果选择相关 HTML 正文。",
+                "context_sources": [],
+                "context_default": null,
+                "aliases": [],
                 "allowed_values": [],
                 "item_type": null,
                 "minimum": null,
@@ -153,7 +169,7 @@
         "type": "string",
         "required": false,
         "requirement_level": "optional",
-        "purpose": "前一步搜索结果 ID。",
+        "purpose": "本次会话中网页搜索返回的结果 ID。",
         "how_to_obtain": "从当前 Thought、task 或前置工具真实结果中取得 result_id；来源没有时不得编造。",
         "context_sources": [],
         "context_default": null,
@@ -186,6 +202,22 @@
           "字段"
         ],
         "validation_note": "可选字段缺失不应自动判为不可执行。"
+      },
+      {
+        "name": "fallback_for",
+        "type": "string",
+        "required": false,
+        "requirement_level": "optional",
+        "purpose": "补读同一线索的独立公开来源时，传原页回执中的 read_ref，并用 result_id 指定另一来源。每个原页最多补读一次。",
+        "how_to_obtain": "仅在原页回执建议换来源时使用其 read_ref 原值。优先从已有搜索结果选择相关 HTML 正文。",
+        "context_sources": [],
+        "context_default": null,
+        "allowed_values": [],
+        "minimum": null,
+        "maximum": null,
+        "example": null,
+        "aliases": [],
+        "validation_note": "可选字段缺失不应自动判为不可执行。"
       }
     ]
   },
@@ -193,26 +225,27 @@
     "architecture": "http_reader_with_browser_fallback",
     "backends": [
       {
-        "name": "Firecrawl",
-        "kind": "external_api_or_mcp",
-        "role": "网页正文提取与抓取",
-        "official_url": "https://docs.firecrawl.dev/mcp-server",
-        "authentication": "Firecrawl API Key",
+        "name": "Python urllib",
+        "kind": "local_http_client",
+        "role": "读取公开 HTML 并提取正文",
+        "official_url": "https://docs.python.org/3/library/urllib.request.html",
+        "authentication": "无",
         "license_note": "使用前核对软件与数据许可。"
       },
       {
-        "name": "Microsoft Playwright MCP",
-        "kind": "local_browser_mcp",
-        "role": "动态页面只读渲染与交互",
-        "official_url": "https://github.com/microsoft/playwright-mcp",
+        "name": "Playwright for Python",
+        "kind": "local_browser",
+        "role": "可选的动态网页渲染与截图",
+        "official_url": "https://playwright.dev/python/",
         "authentication": "无",
         "license_note": "使用前核对软件与数据许可。"
       }
     ],
     "execution_flow": [
-      "验证 URL/result_id 与允许域名",
-      "普通 HTTP 提取失败后才启用浏览器",
-      "返回正文片段、标题、时间和页面证据"
+      "从 URL 或已登记的 result_id 确定目标并检查公网地址",
+      "读取 HTML，按需要渲染动态正文或截图",
+      "向 Agent 返回实际页面的证据及限制",
+      "若回执建议换来源，可用 fallback_for 关联一次独立来源的补读"
     ],
     "limitations": [
       "登录/验证码/付费墙不得绕过",

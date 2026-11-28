@@ -17,11 +17,15 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from http.client import HTTPException
 from typing import Any, Protocol, runtime_checkable
 
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.runtime.file_io import retry_file_busy
 
 _OP_CONSTRUCTION = "construction"
 _OP_PERMIT = "permit"
@@ -161,9 +165,11 @@ class RegistryInputError(Exception):
 class EngineUnavailableError(Exception):
     """建设/许可档案未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable", *,
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -401,7 +407,7 @@ def _execute(
     except RegistryInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, exc.diagnostics)
 
 def _collect_hits(
     providers: list[RegistryProvider],
@@ -1067,7 +1073,7 @@ def _load_dump(path: str) -> AuthorizedDumpProvider:
     if file_path.suffix.lower() == ".csv":
         return AuthorizedDumpProvider(_load_csv(file_path))
     try:
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
+        raw = json.loads(retry_file_busy(file_path.read_text, encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise EngineUnavailableError(f"授权建设/许可档案无法读取: {exc}") from exc
     if isinstance(raw, dict):
@@ -1077,7 +1083,7 @@ def _load_dump(path: str) -> AuthorizedDumpProvider:
     return AuthorizedDumpProvider([item for item in raw if isinstance(item, dict)])
 
 def _load_csv(path: Path) -> list[dict[str, Any]]:
-    with path.open(encoding="utf-8", newline="") as handle:
+    with retry_file_busy(path.open, encoding="utf-8", newline="") as handle:
         return [dict(row) for row in csv.DictReader(handle)]
 
 def _provider_name(provider: RegistryProvider) -> str:
@@ -1181,18 +1187,21 @@ def _http_json(
     error_prefix: str,
 ) -> Any:
     request = urllib.request.Request(url, method="GET")
+    diagnostics: dict[str, Any] = {}
     for key, value in headers.items():
         request.add_header(key, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            return json.loads(response.read().decode("utf-8"))
+        body = read_with_retry(request, timeout=timeout_sec, read=lambda response: response.read(), diagnostics=diagnostics)
+        return json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}: {detail[:200]}") from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(f"{error_prefix} 网络失败: {exc.reason}") from exc
-    except (json.JSONDecodeError, TimeoutError, OSError) as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
+        exc.close()
+        raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}",
+                                     diagnostics={**diagnostics, "http_status": exc.code}) from exc
+    except (OSError, HTTPException) as exc:
+        code, description = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}：{description}", code, diagnostics=diagnostics) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON", "provider_error", diagnostics=diagnostics) from exc
 
 def _append_query(endpoint: str, query: str) -> str:
     separator = "&" if urllib.parse.urlparse(endpoint).query else "?"
@@ -1241,5 +1250,5 @@ def _strip_forbidden(value: Any) -> Any:
         return [_strip_forbidden(item) for item in value]
     return value
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)

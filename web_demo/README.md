@@ -108,6 +108,32 @@ $env:GEOAGENT_CODEX_BIN = 'C:\YourPath\codex.exe'
 
 App Server 是演进中的接口。本次实测 CLI 为 `0.166.0-alpha.6`；未承诺任意旧版 CLI 或所有平台完全兼容。迁移时先检查登录／状态，遇审批配置或协议不兼容应更新 CLI，而不是修改自己的全局凭证。
 
+### 启用动态网页读取
+
+`web_page_read` 默认优先读取静态正文，动态渲染默认关闭。需要读取 JavaScript 加载的正文或获取页面截图时，在项目的 Python 环境安装 Playwright。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install playwright
+```
+
+若部署机已安装 Google Chrome，可在仓库根目录的 `.env` 加入下列配置并启动新调查。已安装 Microsoft Edge 的机器将 `chrome` 改为 `msedge`。
+
+```dotenv
+ALLOW_REAL_TOOL_API=true
+WEB_PAGE_READ_JS_ENGINE=playwright
+WEB_PAGE_READ_BROWSER_CHANNEL=chrome
+```
+
+若使用 Playwright 管理的 Chromium，省略 `WEB_PAGE_READ_BROWSER_CHANNEL`，并在同一个 Python 环境执行 `.\.venv\Scripts\python.exe -m playwright install chromium`。
+
+读取器在等待正文后仍遇到空壳页面时会返回 `js_required`。诊断中的 `rendered_content_missing` 表示浏览器已渲染但未取到足够正文，`playwright_not_installed` 或 `browser_unavailable` 表示需要检查该部署的 Python 依赖或浏览器。页面出现登录、验证码或付费墙时，读取器保留相应限制。
+
+### 原页读不到时核实线索
+
+原页回执含 `diagnostics.next_action=try_alternate_html` 时，agent 可以从已有搜索结果中选一篇来自独立来源、涉及同一线索的网页。再次调用 `web_page_read.open_result`，用 `result_id` 指定备选页面，用 `fallback_for` 传回原页的 `diagnostics.read_ref`。每个引用最多补读一次。
+
+`body_status=delivered` 表示工具已交付正文。核实线索时，引用实际读到的页面和支持该线索的段落。若只拿到搜索摘要，标注“仅搜索摘要，正文未核实”。
+
 ## 数据与权限
 
 - 真实模式会把图片和问题发送给 Codex 所用模型，**不是完全离线推理**。网页提交前要求授权。
@@ -121,6 +147,35 @@ App Server 是演进中的接口。本次实测 CLI 为 `0.166.0-alpha.6`；未�
 - 要清理历史，请先停止服务，备份后只删除指定 run-id 的目录；没有自动清理或自动删除原始数据。
 
 ## 测试与交接
+
+### 按题复核地理答案
+
+运行结束后，用本机导出的 `run.json` 和参考标签制作清单。每行对应一个定位目标。同一地点的多角度照片共用一行；一题含多个独立地点时为每个目标提供单独的运行记录。将抽样范围内未运行的目标也写入清单并省略 `runFile`，才能统计覆盖率。
+
+```json
+{
+  "cases": [
+    {
+      "id": "case-01",
+      "imageCount": 2,
+      "runFile": "runs/case-01/run.json",
+      "reference": {
+        "administrativeArea": {"country": "JP", "city": ["东京", "Tokyo"]},
+        "sourceVideo": "BV1CDtizwEhE"
+      }
+    },
+    {"id": "case-02", "imageCount": 1, "reference": {"administrativeArea": {"country": "CN"}}}
+  ]
+}
+```
+
+```powershell
+node web_demo/evaluate-case.mjs --manifest=cases.json --out=evaluation.json
+```
+
+`runFile` 相对于清单文件。可用 `imageHashes` 指定期望的有序 SHA-256 数组。参考标签仅在事后评分进程读取。国家可以用两位地区代码，省级行政区、城市、区县分别用 `region`、`city`、`district`。已核对的别名可以写成数组。缺标签与旧记录缺结构化预测均单独统计，已标注上级行政区不符时下级不得分。比较拍摄点时在参考标签中提供 `precision: "camera_point"`、`lat` 和 `lon`；区域代表点或标记 `needs_review` 的坐标不参与拍摄点误差统计。
+
+`coverage` 分单图、多图统计已列入、完成、未运行及失败的目标，各层级另列有标签、可评分及匹配数。`screenedSubset` 仅统计无内置案例提示、搜索回执和源 BV 标识齐全、且未检出已知来源或待审视频链接的记录。逐题 `audit` 保存实际检索中的 BV 标识和视频域名。短链、转载、无标识的答案文本需要人工复核。多源题可用 `sourceVideos` 列出各个来源，未知来源填 null。
 
 ```powershell
 node --test web_demo/test/*.test.mjs

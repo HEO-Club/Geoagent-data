@@ -363,6 +363,37 @@ def test_anthropic_endpoint_kind_distinguishes_official_and_relay() -> None:
     assert normalize_anthropic_base_url("https://relay.example/v1") == "https://relay.example"
 
 
+@pytest.mark.parametrize(("fault", "attempts"), [
+    ("connect", 2), ("connect_timeout", 2), ("read", 1), ("redirect", 1), ("certificate", 1),
+])
+def test_sdk_reconnects_only_before_the_original_message_was_sent(fault, attempts):
+    import httpx
+    import ssl
+    from openai import APIConnectionError
+
+    request = httpx.Request("POST", "https://model.example/chat")
+    failed_request = httpx.Request("GET", "https://model.example/other") if fault == "redirect" else request
+    failure_type = {"connect_timeout": httpx.ConnectTimeout, "read": httpx.ReadError}.get(fault, httpx.ConnectError)
+    failure = failure_type("transport failure", request=failed_request)
+    if fault == "certificate":
+        failure.__cause__ = ssl.SSLCertVerificationError()
+    timeouts = []
+
+    def send(*, timeout):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            raise APIConnectionError(request=request) from failure
+        return "ok"
+
+    if attempts == 1:
+        with pytest.raises(APIConnectionError):
+            query_mod._create_message(send, 5)
+    else:
+        assert query_mod._create_message(send, 5) == "ok"
+        assert 0 < timeouts[1] <= timeouts[0] <= 5
+    assert len(timeouts) == attempts
+
+
 def test_anthropic_client_keeps_request_and_response_model(monkeypatch: Any) -> None:
     captured: dict[str, Any] = {}
 
@@ -403,6 +434,7 @@ def test_anthropic_client_keeps_request_and_response_model(monkeypatch: Any) -> 
     )
     assert captured["model"] == "relay-alias"
     assert captured["client"]["api_key"] == "test-key"
+    assert captured["client"]["max_retries"] == 0
     assert captured["client"]["base_url"] == "https://relay.example"
     assert response.requested_model == "relay-alias"
     assert response.response_model == "claude-sonnet-4-5-20250929"
@@ -456,6 +488,7 @@ def test_openai_compatible_client_is_relay(monkeypatch: Any) -> None:
         )
     )
     assert captured["stream"] is True
+    assert captured["client"]["max_retries"] == 0
     assert "extra_body" not in captured
     assert captured["model"] == "qwen-flash"
     assert response.provider == "openai_compatible"

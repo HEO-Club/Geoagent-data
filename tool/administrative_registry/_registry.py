@@ -13,11 +13,15 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from http.client import HTTPException
 from typing import Any, Protocol, runtime_checkable
 
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.runtime.file_io import retry_file_busy
 
 _OP_ADMIN = "administrative"
 _OP_DIRECTORY = "directory"
@@ -88,9 +92,11 @@ class RegistryInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实地名档案未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable", *,
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -338,7 +344,7 @@ def _execute(
     except RegistryInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, exc.diagnostics)
 
 def _collect_hits(
     providers: list[GazetteerProvider],
@@ -501,7 +507,9 @@ def _resolve_hierarchy(
     if operation == _OP_ADMIN and provider_id:
         try:
             chain = _normalize_hierarchy(provider.hierarchy(provider_id) or [])
-        except EngineUnavailableError:
+        except EngineUnavailableError as exc:
+            if exc.error_code == "cancelled":
+                raise
             chain = []
     if not chain:
         chain = _normalize_hierarchy(raw.get("hierarchy") or [])
@@ -953,7 +961,7 @@ def _load_official_dump(path: str) -> OfficialDumpProvider:
     if file_path.suffix.lower() == ".csv":
         return OfficialDumpProvider(_load_official_csv(file_path))
     try:
-        raw = json.loads(file_path.read_text(encoding="utf-8"))
+        raw = json.loads(retry_file_busy(file_path.read_text, encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise EngineUnavailableError(f"官方地名档案无法读取: {exc}") from exc
     if isinstance(raw, dict):
@@ -963,7 +971,7 @@ def _load_official_dump(path: str) -> OfficialDumpProvider:
     return OfficialDumpProvider([item for item in raw if isinstance(item, dict)])
 
 def _load_official_csv(path: Path) -> list[dict[str, Any]]:
-    with path.open(encoding="utf-8", newline="") as handle:
+    with retry_file_busy(path.open, encoding="utf-8", newline="") as handle:
         return [dict(row) for row in csv.DictReader(handle)]
 
 def _provider_name(provider: GazetteerProvider) -> str:
@@ -1047,31 +1055,29 @@ def _http_json(
     error_prefix: str,
 ) -> Any:
     request = urllib.request.Request(url, method="GET")
+    diagnostics: dict[str, Any] = {}
     for key, value in headers.items():
         request.add_header(key, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            return json.loads(response.read().decode("utf-8"))
+        body = read_with_retry(request, timeout=timeout_sec, read=lambda response: response.read(), diagnostics=diagnostics)
+        return json.loads(body.decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
+        exc.close()
         error_code = {
             401: "authentication_failed",
             403: "permission_denied",
             429: "rate_limited",
         }.get(exc.code, "provider_error" if exc.code >= 500 else "engine_unavailable")
         raise EngineUnavailableError(
-            f"{error_prefix} HTTP {exc.code}: {detail[:200]}",
+            f"{error_prefix} HTTP {exc.code}",
             error_code,
+            diagnostics={**diagnostics, "http_status": exc.code},
         ) from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(
-            f"{error_prefix} 网络失败: {exc.reason}",
-            "network_error",
-        ) from exc
-    except TimeoutError as exc:
-        raise EngineUnavailableError(f"{error_prefix} 超时: {exc}", "timeout") from exc
-    except (json.JSONDecodeError, OSError) as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}", "provider_error") from exc
+    except (OSError, HTTPException) as exc:
+        code, description = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}：{description}", code, diagnostics=diagnostics) from exc
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON", "provider_error", diagnostics=diagnostics) from exc
 
 def _append_query(endpoint: str, query: str) -> str:
     separator = "&" if urllib.parse.urlparse(endpoint).query else "?"
@@ -1126,5 +1132,5 @@ def _strip_forbidden(value: Any) -> Any:
         return [_strip_forbidden(item) for item in value]
     return value
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)

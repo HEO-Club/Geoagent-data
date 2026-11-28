@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from tool._call_control import current_call
+from tool.runtime.file_io import retry_file_busy
 _RESULT_ID_RE = re.compile(r"^[a-z0-9_]+_[a-f0-9]{16}$")
 _CREDENTIAL_KEY_RE = re.compile(
     r"(^|_)(api_?key|access_?token|client_?secret|password|authorization)($|_)",
@@ -103,10 +105,10 @@ class FilesystemResultStore:
         if not _RESULT_ID_RE.fullmatch(token):
             raise KeyError(result_id)
         path = self.root / f"{token}.json"
-        if not path.is_file():
-            raise KeyError(result_id)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(retry_file_busy(path.read_text, encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise KeyError(result_id) from exc
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"结果文件损坏: {result_id}") from exc
         if not isinstance(raw, dict) or raw.get("result_id") != token:
@@ -134,6 +136,9 @@ def store_result(
 ) -> str | None:
     store = ctx.result_store if ctx is not None else None
     if store is None:
+        return None
+    control = current_call.get()
+    if control and control.stop_reason():
         return None
     return store.put(namespace, payload)
 
@@ -200,11 +205,14 @@ def _contains_credentials(value: Any) -> bool:
 def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        with temp.open("w", encoding="utf-8") as handle:
+        with retry_file_busy(temp.open, "x", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, path)
+        control = current_call.get()
+        if control and (stopped := control.stop_reason()):
+            raise InterruptedError(stopped[0])
+        retry_file_busy(os.replace, temp, path)
     finally:
         if temp.exists():
             temp.unlink()

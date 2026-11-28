@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from http.client import IncompleteRead
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -508,6 +509,24 @@ def test_injected_results_strip_forbidden_keys() -> None:
     keys = _nested_keys(observation.result)
     assert "confirmed_location" not in keys
     assert observation.result["routes"][0]["distance_m"] == 25000
+
+
+def test_osrm_reconnects_after_incomplete_response(monkeypatch):
+    class Partial(_FakeHttpResponse):
+        def read(self):
+            raise IncompleteRead(b"half")
+
+    responses = [Partial({}), _FakeHttpResponse(_sample_osrm())]
+    monkeypatch.setattr(route_mod.urllib.request, "urlopen", lambda *args, **kw: responses.pop(0))
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("ROUTE_QUERY_PROVIDER", "osrm")
+    monkeypatch.setenv("ROUTE_OSRM_ENDPOINT", "https://routes.example")
+    obs = execute("route_query", "route", purpose="verify read recovery", inputs={
+        "origin": "113.67,34.89", "destination": "113.80,34.75",
+    })
+    assert obs.ok, obs.error
+    assert obs.result["routes"][0]["distance_m"] == 24880.4
+    assert not responses
 
 
 def test_invalid_waypoints_is_rejected() -> None:

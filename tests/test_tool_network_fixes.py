@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from tool import _http_safety as safety
+from tool import RuntimeContext, execute
 from tool.geocode import _geocode as geo
 from tool.web_search import _search as search
 
@@ -29,8 +30,8 @@ def test_serp_empty_is_not_engine_failure(monkeypatch):
     assert search._serp_organic_to_web(raw, include_social=False) == {'web': {'results': []}}
 
 
-def test_serp_transport_retries_once(monkeypatch):
-    call = Mock(side_effect=[TimeoutError(), Response({'organic_results': []})])
+def test_serp_dns_retries_once_before_transmission(monkeypatch):
+    call = Mock(side_effect=[socket.gaierror(), Response({'organic_results': []})])
     monkeypatch.setattr(search.urllib.request, 'urlopen', call)
     search._http_json('https://serpapi.com/search.json', headers={}, timeout_sec=1, error_prefix='test')
     assert call.call_count == 2
@@ -43,6 +44,32 @@ def test_serp_http_failure_no_blind_retry(monkeypatch, code):
     with pytest.raises(search.EngineUnavailableError, match=str(code)):
         search._http_json('https://serpapi.com/search.json', headers={}, timeout_sec=1, error_prefix='test')
     assert call.call_count == 1
+
+
+def test_serpapi_web_and_geocoding_keep_provider_and_http_status(monkeypatch):
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("SERPAPI_API_KEY", "synthetic-diagnostics-key")
+    monkeypatch.setenv("SERPAPI_BUDGET_DB", "")
+    monkeypatch.setenv("GEOAGENT_DEFAULT_SERPAPI_BUDGET_DB", "")
+    monkeypatch.setenv("SERPAPI_MAX_REQUESTS", "")
+    monkeypatch.setenv("SERPAPI_MAX_WEB_REQUESTS", "")
+    calls = Mock(side_effect=[
+        urllib.error.HTTPError("https://serpapi.com/", 429, "limited", {}, None),
+        urllib.error.HTTPError("https://serpapi.com/", 429, "limited", {}, None),
+    ])
+    monkeypatch.setattr(search.urllib.request, "urlopen", calls)
+    context = RuntimeContext()
+    web = execute("web_search", "keyword_search", purpose="example", inputs={"query": "Paris"}, ctx=context)
+    maps = execute("geocode", "geocode", purpose="example",
+                   inputs={"query": "Paris", "provider": "serpapi_maps"}, ctx=context)
+    assert web.error_code == maps.error_code == "rate_limited"
+    assert web.diagnostics == {
+        "provider": "serpapi_google", "stage": "search", "http_status": 429, "retry_count": 0,
+    }
+    assert maps.diagnostics == {
+        "provider": "serpapi_maps", "stage": "geocode", "http_status": 429, "retry_count": 0,
+    }
+    assert calls.call_count == 2
 
 
 def test_serp_real_error_is_not_empty(monkeypatch):
@@ -118,20 +145,42 @@ def test_maps_reverse_is_explicitly_unsupported():
         provider.lookup(geo.GeocodeRequest(direction='reverse', query='104,12', top_k=1, location=geo.GeoPoint(12, 104)))
 
 
-def test_overpass_total_budget_includes_failover_and_backoff(monkeypatch):
+@pytest.mark.parametrize(
+    ("budget_sec", "round_timeouts", "expected_backoffs"),
+    [(24, [8], []), (60, [8, 7], [(24, 15)])],
+    ids=["one-round", "two-rounds-with-backoff"],
+)
+def test_overpass_total_budget_includes_failover_and_backoff(
+    monkeypatch, budget_sec, round_timeouts, expected_backoffs,
+):
     from tool.osm_query import _query as osm
-    now = [0.0]
-    monkeypatch.setattr(osm.time, 'monotonic', lambda: now[0])
-    timeouts = []
-    def fail(*args, timeout_sec, **kwargs):
-        timeouts.append(timeout_sec)
-        now[0] += min(20, timeout_sec)
-        raise osm.EngineUnavailableError('busy', 'timeout')
-    monkeypatch.setattr(osm, '_http_post_json', fail)
-    provider = osm.OverpassProvider(endpoints=('https://a.test/', 'https://b.test/', 'https://c.test/'),
-                                    user_agent='test', timeout_sec=25,
-                                    sleep=lambda delay: now.__setitem__(0, now[0]+delay))
-    with pytest.raises(osm.EngineUnavailableError, match='预算'):
-        provider.query(osm.OsmQueryRequest(ql='test', timeout_sec=25, operation='query'))
-    assert now[0] <= 60
-    assert len(timeouts) == 3
+
+    now = 0.0
+    endpoints = ("https://a.test/", "https://b.test/", "https://c.test/")
+    attempts = []
+    backoffs = []
+
+    def fail(endpoint, *, timeout_sec, **kwargs):
+        nonlocal now
+        attempts.append((endpoint, timeout_sec))
+        now += timeout_sec
+        raise osm.EngineUnavailableError("busy", "timeout")
+
+    def sleep(delay):
+        nonlocal now
+        backoffs.append((now, delay))
+        now += delay
+
+    monkeypatch.setattr(osm.time, "monotonic", lambda: now)
+    monkeypatch.setattr(osm, "_http_post_json", fail)
+    provider = osm.OverpassProvider(
+        endpoints=endpoints, user_agent="test", timeout_sec=25,
+        total_timeout_sec=budget_sec, sleep=sleep,
+    )
+    with pytest.raises(osm.EngineUnavailableError, match="预算") as stopped:
+        provider.query(osm.OsmQueryRequest(ql="test", timeout_sec=25, operation="query"))
+
+    assert stopped.value.error_code == "timeout"
+    assert attempts == [(endpoint, timeout) for timeout in round_timeouts for endpoint in endpoints]
+    assert backoffs == expected_backoffs
+    assert now == budget_sec

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -124,9 +124,43 @@ function assertHeaders(response) {
 }
 
 function assertPublicRun(run) {
-  for (const key of ['dir', 'imagePath', 'rpc']) assert.ok(!Object.hasOwn(run, key), `${key} must stay private`);
+  for (const key of ['dir', 'imagePath', 'imagePaths', 'rpc']) assert.ok(!Object.hasOwn(run, key), `${key} must stay private`);
   assert.match(run.id, /^[a-f0-9-]{36}$/);
 }
+
+test('multi-view runs store, serve and reload every image in upload order', async t => {
+  const second = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGNkYPjPwMDAxMDAwMDAAAALHwEDmIWXfgAAAABJRU5ErkJggg==', 'base64');
+  const images = [PNG, second].map(bytes => ({ dataUrl: 'data:image/png;base64,' + bytes.toString('base64') }));
+  const { app, start, stop } = await fixture(t);
+  const response = await post(app, '/api/runs', demoBody({ prompt: '', images }));
+  assert.equal(response.status, 201, response.text);
+  const id = response.body.id;
+  await events(app, id);
+  await stop(app);
+  const restarted = await start();
+  const { body: run } = await request(restarted, '/api/runs/' + id);
+  assertPublicRun(run);
+  assert.equal(run.imageCount, 2);
+  assert.equal(run.imageUrl, run.imageUrls[0]);
+  assert.deepEqual(run.imageHashes, [PNG, second].map(bytes => createHash('sha256').update(bytes).digest('hex')));
+  for (const [i, route] of run.imageUrls.entries()) {
+    const image = await request(restarted, route);
+    assert.equal(image.status, 200);
+    assert.deepEqual(image.bytes, [PNG, second][i]);
+  }
+  assert.equal((await request(restarted, `/api/runs/${id}/images/3`)).status, 404);
+});
+
+test('invalid multi-view inputs never leave partial photo records', async t => {
+  const { app, store } = await fixture(t);
+  const image = { dataUrl: 'data:image/png;base64,' + PNG.toString('base64') };
+  const truncated = { dataUrl: 'data:image/png;base64,' + PNG.subarray(0, 12).toString('base64') };
+  for (const invalid of [{ image, images: [image] }, { images: Array(9).fill(image) }, { images: [image, truncated] }]) {
+    const response = await post(app, '/api/runs', demoBody(invalid));
+    assert.equal(response.status, 400);
+  }
+  assert.deepEqual(await readdir(store), []);
+});
 
 test('status uses only the injected probe and exposes skill metadata, not local paths/content', async t => {
   const { app } = await fixture(t);

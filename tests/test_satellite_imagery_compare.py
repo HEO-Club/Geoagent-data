@@ -71,6 +71,20 @@ def _png_bytes(color: tuple[int, int, int] = (30, 90, 40), size: tuple[int, int]
     return buffer.getvalue()
 
 
+def _masked_png(
+    size: tuple[int, int],
+    valid_box: tuple[int, int, int, int],
+    *,
+    valid_color: tuple[int, int, int] = (0, 255, 255),
+    hidden_color: tuple[int, int, int] = (255, 0, 0),
+) -> bytes:
+    image = Image.new("RGBA", size, (*hidden_color, 0))
+    image.paste((*valid_color, 255), valid_box)
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def _textured_png(size: tuple[int, int] = (32, 32)) -> bytes:
     image = Image.new("RGB", size, (20, 40, 60))
     draw = ImageDraw.Draw(image)
@@ -267,6 +281,10 @@ def test_compare_time_two_years_returns_overlay_and_dates(tmp_path: Path) -> Non
     assert captured == {"2018-06-08", "2024-06-12"}
     pair = observation.result["pairs"][0]
     assert pair["mae"] > 0
+    assert pair["quality_mask"] == "unavailable"
+    assert pair["valid_overlap_ratio"] is None
+    assert pair["valid_pixel_count"] is None
+    assert observation.result["conditions"]["quality_mask_complete"] is False
     assert pair["overlay_image_id"]
     assert observation.artifacts.get("overlay_image_id")
     assert Path(str(observation.artifacts["image_path"])).is_file()
@@ -274,6 +292,88 @@ def test_compare_time_two_years_returns_overlay_and_dates(tmp_path: Path) -> Non
     assert "demolished" not in _nested_keys(observation.result)
     assert "confirmed_location" not in _nested_keys(observation.result)
     assert any("伪变化" in item or "SCL" in item for item in observation.result["assumptions"])
+
+
+def test_compare_time_uses_common_valid_pixels_after_resampling(tmp_path: Path) -> None:
+    provider = FakeSatelliteProvider(
+        png_by_scene={
+            "S2_2018": _masked_png((16, 8), (0, 0, 8, 8), hidden_color=(0, 0, 0)),
+            "S2_2024": _masked_png((8, 4), (0, 0, 4, 4)),
+        }
+    )
+    observation = _call(
+        "compare_time",
+        inputs={"area": {"bbox": [113.5, 34.7, 113.8, 34.9]}, "times": ["2018", "2024"]},
+        provider=provider,
+        tmp_path=tmp_path,
+    )
+    assert observation.ok is True
+    assert observation.result is not None
+    assert observation.result["conditions"]["quality_mask_complete"] is True
+    pair = observation.result["pairs"][0]
+    assert pair["resampled"] is True
+    assert pair["quality_mask"] == "both"
+    assert pair["valid_overlap_ratio"] == 0.5
+    assert pair["valid_pixel_count"] == 64
+    assert pair["total_pixel_count"] == 128
+    assert pair["mae"] == 0.0
+    assert pair["changed_ratio"] == 0.0
+    assert pair["change_regions"] == []
+    for path_key in ("image_path", "diff_image_path"):
+        with Image.open(str(observation.artifacts[path_key])) as image:
+            assert image.mode == "RGBA"
+            assert image.getpixel((7, 0))[-1] == 255
+            assert image.getpixel((8, 0))[-1] == 0
+
+
+def test_compare_time_rejects_small_overlap(tmp_path: Path) -> None:
+    provider = FakeSatelliteProvider(
+        png_by_scene={
+            "S2_2018": _masked_png((8, 8), (0, 0, 4, 8)),
+            "S2_2024": _masked_png((8, 8), (3, 0, 8, 8)),
+        }
+    )
+    observation = _call(
+        "compare_time",
+        inputs={"area": {"bbox": [113.5, 34.7, 113.8, 34.9]}, "times": ["2018", "2024"]},
+        provider=provider,
+        tmp_path=tmp_path,
+    )
+    assert observation.ok is False
+    assert observation.error_code == "insufficient_imagery"
+    assert observation.error is not None
+    assert "12.5%" in observation.error
+    assert not observation.artifacts
+
+
+def test_compare_time_reports_skipped_pairs_and_partial_masks(tmp_path: Path) -> None:
+    provider = FakeSatelliteProvider(
+        scenes=[*_sample_scenes(), _scene("S2_2020", "2020-06-11T03:11:00Z", 3.2, 10.0)],
+        png_by_scene={
+            "S2_2018": _masked_png((8, 8), (0, 0, 4, 8)),
+            "S2_2020": _masked_png((8, 8), (4, 0, 8, 8)),
+            "S2_2024": _png_bytes((255, 0, 0)),
+        },
+    )
+    observation = _call(
+        "compare_time",
+        inputs={"area": {"bbox": [113.5, 34.7, 113.8, 34.9]}, "times": ["2018", "2020", "2024"]},
+        provider=provider,
+        tmp_path=tmp_path,
+    )
+    assert observation.ok is True
+    assert observation.result is not None
+    assert observation.result["comparable"] is False
+    assert observation.result["conditions"]["quality_mask_complete"] is False
+    [pair] = observation.result["pairs"]
+    assert pair["quality_mask"] == "partial"
+    assert pair["valid_overlap_ratio"] == 0.5
+    assert pair["changed_ratio"] == 1.0
+    [skipped] = observation.result["skipped_pairs"]
+    assert skipped["quality_mask"] == "both"
+    assert skipped["valid_overlap_ratio"] == 0.0
+    assert "changed_ratio" not in skipped
+    assert "diff_image_id" not in skipped
 
 
 def test_compare_time_one_year_missing_is_insufficient_imagery() -> None:

@@ -17,6 +17,7 @@ from tool.image_edit._transform import (
     _try_json,
 )
 from tool.runtime.image_store import ImageResolveError, put_image, resolve_image_ref
+from tool.runtime.file_io import retry_file_busy
 
 CURRENT_IMAGES_REF = "$current_images"
 _METHODS = frozenset({"feature", "pixel", "histogram", "geometry", "auto"})
@@ -212,7 +213,7 @@ def _load_images(refs: list[str], ctx: RuntimeContext | None) -> list[LoadedImag
     for ref in refs:
         image_id, path = resolve_image_ref(ref, ctx)
         try:
-            with Image.open(path) as opened:
+            with retry_file_busy(Image.open, path) as opened:
                 _check_pixel_count(opened.size, ctx, "max_input_image_pixels")
                 image = opened.convert("RGB")
         except RegionError:

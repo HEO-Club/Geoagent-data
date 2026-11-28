@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+
+import pytest
 
 from tool import execute
 from tool.contract import Observation, RuntimeContext
@@ -459,3 +462,124 @@ class _FakeHttpResponse:
 
     def __exit__(self, *args: object) -> None:
         return None
+
+
+@pytest.mark.parametrize(
+    ("operation", "scope", "query_suffix"),
+    [
+        ("site_search", {"site": "https://www.example.com/news"}, "site:example.com"),
+        (
+            "keyword_search",
+            {"domains": ["example.com", "example.org"], "language": "en"},
+            "site:example.com OR site:example.org lang:en",
+        ),
+    ],
+)
+def test_deepseek_applies_scoped_filters_and_preserves_search_handles(monkeypatch, operation, scope, query_suffix):
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    url = "https://news.example.com/park"
+    item = {
+        "title": "Park",
+        "url": url,
+        "snippet": "Visitor hours",
+        "date": "2024-03-01T00:59:59+01:00",
+        "content": "private full text",
+        "summary": "not the display snippet",
+    }
+
+    def respond(request, timeout):
+        assert request.full_url == "https://api.deepseek.com/v1/tools/search"
+        assert request.get_method() == "POST"
+        assert request.get_header("Authorization") == "Bearer test-key"
+        redirected = search_mod.urllib.request.HTTPRedirectHandler().redirect_request(
+            request, None, 302, "Found", {}, "https://example.org/"
+        )
+        assert redirected.get_header("Authorization") is None
+        assert json.loads(request.data) == {
+            "query": f"park {query_suffix} after:2024-02-28 before:2024-03-01",
+            "count": 50,
+            "need_content": False,
+        }
+        return _FakeHttpResponse({
+            "results": [
+                item,
+                dict(item, url="https://example.com.evil.org/"),
+                dict(item, url="https://[invalid"),
+                dict(item, date=None),
+                dict(item, date="2024-03-01T00:00:00Z"),
+                dict(item, date="invalid"),
+            ]
+        })
+
+    monkeypatch.setattr(search_mod.urllib.request, "urlopen", respond)
+    ctx = RuntimeContext()
+    obs = _search(
+        operation=operation,
+        inputs={"query": "park", "time_range": "2024-02-29", "top_k": 99, **scope},
+        ctx=ctx,
+    )
+    assert obs.ok, obs.error
+    assert obs.result["applied"]["engine"] == "deepseek"
+    assert obs.result["results"] == [{"title": "Park", "url": url, "snippet": "Visitor hours", "result_id": "ws_1"}]
+    assert ctx.extras["_web_search_results"]["ws_1"]["url"] == url
+
+
+def test_deepseek_bounds_and_configuration_errors(monkeypatch):
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "")
+    assert "DEEPSEEK_API_KEY" in _search(ctx=RuntimeContext()).error
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    oversized = _search(inputs={"query": "桥" * 128, "domains": ["example.com"]}, ctx=RuntimeContext())
+    assert oversized.error_code == "invalid_query"
+    assert _search(inputs={"time_range": "2024-02-30"}, ctx=RuntimeContext()).error_code == "invalid_time_range"
+    monkeypatch.setattr(search_mod.urllib.request, "urlopen", lambda *a, **k: _FakeHttpResponse({"results": []}))
+    assert _search(inputs={"query": "桥" * 128}, ctx=RuntimeContext()).result["results"] == []
+    monkeypatch.setattr(search_mod.urllib.request, "urlopen", lambda *a, **k: _FakeHttpResponse({}))
+    assert _search(ctx=RuntimeContext()).error_code == "engine_unavailable"
+
+
+@pytest.mark.parametrize("fault", ["handshake", "body", "unproven_eof"])
+def test_deepseek_only_replays_an_unsent_post(monkeypatch, fault):
+    import http.client
+    import ssl
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("WEB_SEARCH_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", lambda conn: setattr(conn, "sock", Mock()))
+    monkeypatch.setattr(ssl.SSLContext, "wrap_socket", Mock(side_effect=ssl.SSLEOFError()))
+    requests = []
+
+    def open_search(request, timeout):
+        requests.append(request)
+        if fault == "handshake" and len(requests) == 1:
+            # Exercise the real stdlib handshake, substituting only TCP and TLS I/O.
+            http.client.HTTPSConnection("test.invalid", timeout=timeout).request("POST", "/", body=request.data)
+        if fault == "unproven_eof":
+            raise ssl.SSLEOFError()
+        response = _FakeHttpResponse({"results": []})
+        if fault == "body":
+            response.read = Mock(side_effect=http.client.IncompleteRead(b"partial"))
+        return response
+
+    monkeypatch.setattr(search_mod.urllib.request, "urlopen", open_search)
+    obs = _search(inputs={"query": "public park"}, ctx=RuntimeContext())
+    if fault == "handshake":
+        assert len(requests) == 2
+        assert obs.ok and obs.diagnostics["retry_count"] == 1
+    else:
+        assert len(requests) == 1 and not obs.ok
+        assert obs.diagnostics["retry_count"] == 0
+
+
+def test_deepseek_relative_day_is_rolling_24_hours():
+    now = datetime(2024, 3, 1, 12, tzinfo=timezone.utc)
+    start, end = search_mod._deepseek_time_window("pd", now)
+    assert start == now - timedelta(hours=24)
+    assert end == now
+    assert not search_mod._published_in_window("2024-02-29T11:59:59Z", start, end)
+    assert search_mod._published_in_window("2024-02-29T12:00:00Z", start, end)

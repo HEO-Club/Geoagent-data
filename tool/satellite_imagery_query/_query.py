@@ -2,22 +2,31 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import closing, nullcontext
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any, Protocol, runtime_checkable
 
+import requests
 from PIL import Image
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTimeoutError
 
+from tool._call_control import current_call
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import failed_before_send
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.image_store import put_image
 
@@ -36,6 +45,8 @@ _DEFAULT_TOKEN = (
 )
 _DEFAULT_TIMEOUT_SEC = 30.0
 _HTTP_ATTEMPTS = 3
+_HTTP_STAGES = {"Copernicus OAuth": "oauth", "Copernicus Catalog": "catalog", "Copernicus Process": "preview"}
+_MCP_PROVIDER_KEY = "_copernicus_connection"
 _DEFAULT_UA = "geoagent-dataset/1.0 (satellite_imagery_query; local)"
 _DEFAULT_SEARCH_RADIUS_M = 2000
 _SEARCH_RADIUS_MIN = 50
@@ -125,22 +136,31 @@ _FORBIDDEN_KEYS = frozenset(
         "taken_at",
     }
 )
-_TRUE_COLOR_EVALSCRIPT = """//VERSION=3
+_SENTINEL_EVALSCRIPT = """//VERSION=3
 function setup() {
-  return { input: ["B04", "B03", "B02"], output: { bands: 3 } };
+  return { input: ["B04", "B03", "B02", "SCL", "dataMask"], output: { bands: 4 } };
 }
 function evaluatePixel(sample) {
-  return [2.5 * sample.B04, 2.5 * sample.B03, 2.5 * sample.B02];
+  // Vegetation, bare soil, water, snow/ice. Drop both terrain and cloud shadows.
+  var valid = sample.dataMask && [4, 5, 6, 11].indexOf(sample.SCL) >= 0;
+  return [2.5 * sample.B04, 2.5 * sample.B03, 2.5 * sample.B02, valid ? 1 : 0];
 }
 """
-_LANDSAT_TM_EVALSCRIPT = """//VERSION=3
+def _landsat_evalscript(red: str, green: str, blue: str) -> str:
+    return """//VERSION=3
 function setup() {
-  return { input: ["B03", "B02", "B01"], output: { bands: 3 } };
+  return { input: ["%(red)s", "%(green)s", "%(blue)s", "BQA", "dataMask"], output: { bands: 4 } };
 }
 function evaluatePixel(sample) {
-  return [2.5 * sample.B03, 2.5 * sample.B02, 2.5 * sample.B01];
+  // Collection 2 QA_PIXEL bits 0–4: fill, dilated cloud, cirrus, cloud, shadow.
+  var valid = sample.dataMask && (sample.BQA & 31) === 0;
+  return [2.5 * sample.%(red)s, 2.5 * sample.%(green)s, 2.5 * sample.%(blue)s, valid ? 1 : 0];
 }
-"""
+""" % {"red": red, "green": green, "blue": blue}
+
+
+_LANDSAT_EVALSCRIPT = _landsat_evalscript("B04", "B03", "B02")
+_LANDSAT_TM_EVALSCRIPT = _landsat_evalscript("B03", "B02", "B01")
 _ASSUMPTIONS = [
     "resolution_m 只筛选原生空间分辨率，不会把 10 m 哨兵影像写成旗杆或小电塔级细节",
     "Sentinel-2 L2A 约 2015 年起、原生约 10 m；更早时相尝试 Landsat（约 30 m）",
@@ -160,9 +180,11 @@ class SatelliteInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实影像服务未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable", *,
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -296,13 +318,18 @@ class CopernicusProvider:
         self._preview_height = preview_height
         self._token: str | None = None
         self._token_expires_at: datetime | None = None
+        self._data_session: requests.Session | None = None
+
+    def close(self) -> None:
+        if self._data_session is not None:
+            self._data_session.close()
+            self._data_session = None
 
     def search_scenes(self, request: SceneSearchRequest) -> list[dict[str, Any]]:
         if not request.collections:
             return []
         features: list[dict[str, Any]] = []
-        errors: list[str] = []
-        succeeded = False
+        errors: list[EngineUnavailableError] = []
         for collection in request.collections:
             body: dict[str, Any] = {
                 "collections": [collection],
@@ -332,14 +359,26 @@ class CopernicusProvider:
                     error_prefix="Copernicus Catalog",
                 )
             except EngineUnavailableError as exc:
-                errors.append(str(exc))
+                # All collections use the same host and authentication.
+                control = current_call.get()
+                if exc.error_code in {"cancelled", "authentication_failed", "permission_denied", "rate_limited"}:
+                    raise
+                if (exc.diagnostics or {}).get("stage") == "oauth":
+                    raise
+                if control and (control.stop_reason() or control.provider_stage == "oauth"):
+                    raise
+                if exc.error_code != "provider_error":
+                    if features:
+                        break
+                    raise
+                errors.append(exc)
                 continue
-            succeeded = True
             found = payload.get("features")
-            if isinstance(found, list):
-                features.extend(item for item in found if isinstance(item, dict))
-        if not succeeded and errors:
-            raise EngineUnavailableError(errors[-1])
+            if not isinstance(found, list):
+                raise EngineUnavailableError("Copernicus Catalog 缺少 features 列表", "invalid_response")
+            features.extend(item for item in found if isinstance(item, dict))
+        if not features and errors:
+            raise errors[-1]
         return features
 
     def fetch_preview(self, request: PreviewRequest) -> bytes:
@@ -347,11 +386,12 @@ class CopernicusProvider:
         width = request.width or self._preview_width
         height = request.height or self._preview_height
         start, end = _scene_process_window(request.scene)
-        evalscript = (
-            _LANDSAT_TM_EVALSCRIPT
-            if request.scene.collection == _COLLECTION_LANDSAT_TM
-            else _TRUE_COLOR_EVALSCRIPT
-        )
+        evalscript = {
+            _COLLECTION_S2: _SENTINEL_EVALSCRIPT,
+            _COLLECTION_LANDSAT_OT: _LANDSAT_EVALSCRIPT,
+            _COLLECTION_LANDSAT_TM: _LANDSAT_TM_EVALSCRIPT,
+            _COLLECTION_LANDSAT_ETM: _LANDSAT_TM_EVALSCRIPT,
+        }[request.scene.collection]
         body: dict[str, Any] = {
             "input": {
                 "bounds": {
@@ -413,16 +453,18 @@ class CopernicusProvider:
         )
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise EngineUnavailableError("Copernicus OAuth 回执不是 JSON") from exc
+        except ValueError as exc:
+            raise EngineUnavailableError("Copernicus OAuth 回执不是 JSON", "invalid_response") from exc
         if not isinstance(payload, dict):
             raise EngineUnavailableError("Copernicus OAuth 回执不是 JSON 对象")
         token = payload.get("access_token")
         if not isinstance(token, str) or not token.strip():
             raise EngineUnavailableError("Copernicus OAuth 未返回 access_token")
-        expires = _as_float(payload.get("expires_in")) or 3600.0
+        expires = _as_float(payload.get("expires_in"))
+        if expires is None:
+            expires = 3600.0
         self._token = token.strip()
-        self._token_expires_at = now + timedelta(seconds=max(60.0, expires - 60.0))
+        self._token_expires_at = now + timedelta(seconds=max(0.0, expires - min(60.0, expires * 0.1)))
         return self._token
 
     def _post_json(self, url: str, body: dict[str, Any], *, error_prefix: str) -> dict[str, Any]:
@@ -434,8 +476,8 @@ class CopernicusProvider:
         )
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except json.JSONDecodeError as exc:
-            raise EngineUnavailableError(f"{error_prefix} 回执不是 JSON") from exc
+        except ValueError as exc:
+            raise EngineUnavailableError(f"{error_prefix} 回执不是 JSON", "invalid_response") from exc
         if not isinstance(payload, dict):
             raise EngineUnavailableError(f"{error_prefix} 回执不是 JSON 对象")
         return payload
@@ -451,14 +493,22 @@ class CopernicusProvider:
         headers = self._auth_header()
         headers["Content-Type"] = "application/json"
         headers["Accept"] = accept
-        return _http_bytes(
-            url,
-            method="POST",
-            headers=headers,
-            body=json.dumps(body).encode("utf-8"),
-            timeout_sec=self._timeout_sec,
-            error_prefix=error_prefix,
-        )
+        if self._data_session is None:
+            self._data_session = requests.Session()
+        try:
+            return _http_bytes(
+                url,
+                method="POST",
+                headers=headers,
+                body=json.dumps(body).encode("utf-8"),
+                timeout_sec=self._timeout_sec,
+                error_prefix=error_prefix,
+                data_session=self._data_session,
+            )
+        except EngineUnavailableError as exc:
+            if exc.error_code == "authentication_failed":
+                self._token = None
+            raise
 
 def execute_retrieve(
     *,
@@ -499,7 +549,7 @@ def execute_retrieve(
     except SatelliteInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, exc.diagnostics)
 
 def execute_change_time(
     *,
@@ -530,7 +580,7 @@ def execute_change_time(
     except SatelliteInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, exc.diagnostics)
 
 def execute_oblique_view(
     *,
@@ -561,7 +611,7 @@ def execute_oblique_view(
     except SatelliteInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, exc.diagnostics)
 
 def _run_query(
     operation: str,
@@ -579,50 +629,64 @@ def _run_query(
     resolution_m = _parse_resolution_m(inputs.get("resolution_m"))
     collections = _select_collections(layer=layer, time_spec=time_spec, resolution_m=resolution_m)
     provider = _resolve_provider(ctx)
-    records: list[SceneRecord] = []
-    if collections:
-        raw_scenes = provider.search_scenes(
-            SceneSearchRequest(
-                bbox=location.bbox,
-                collections=collections,
-                datetime=_catalog_datetime(time_spec),
-                cloud_cover_max=cloud_max,
-                limit=_scene_limit(),
+    owned = isinstance(provider, CopernicusProvider) and provider is not _extras(ctx).get(_MCP_PROVIDER_KEY)
+    provider_lifetime = closing(provider) if owned else nullcontext()
+    with provider_lifetime:
+        records: list[SceneRecord] = []
+        if collections:
+            raw_scenes = provider.search_scenes(
+                SceneSearchRequest(
+                    bbox=location.bbox,
+                    collections=collections,
+                    datetime=_catalog_datetime(time_spec),
+                    cloud_cover_max=cloud_max,
+                    limit=_scene_limit(),
+                )
             )
+            if (control := current_call.get()) is not None:
+                control.provider_stage = None
+            records = [
+                record
+                for record in (_normalize_scene(item) for item in raw_scenes)
+                if record is not None and _scene_matches(record, time_spec, cloud_max, resolution_m)
+            ]
+        chosen = _select_scene(records, time_spec)
+        # Publish a changed scene only after its preview has been decoded and stored.
+        session = replace(reuse_session) if reuse_session is not None else _new_session(
+            ctx,
+            provider_name=_provider_name(provider),
+            bbox=location.bbox,
+            layer=layer,
         )
-        records = [
-            record
-            for record in (_normalize_scene(item) for item in raw_scenes)
-            if record is not None and _scene_matches(record, time_spec, cloud_max, resolution_m)
-        ]
-    chosen = _select_scene(records, time_spec)
-    session = reuse_session or _new_session(
-        ctx,
-        provider_name=_provider_name(provider),
-        bbox=location.bbox,
-        layer=layer,
-    )
-    session.bbox = location.bbox
-    session.layer = layer
+        session.bbox = location.bbox
+        session.layer = layer
+        preview = None
+        if chosen is None:
+            _clear_scene(session)
+        else:
+            _apply_scene(session, chosen)
+            preview = provider.fetch_preview(
+                PreviewRequest(
+                    bbox=location.bbox,
+                    scene=chosen,
+                    width=_preview_width(),
+                    height=_preview_height(),
+                )
+            )
     image_id: str | None = None
     artifacts: dict[str, Any] = {}
-    if chosen is None:
-        _clear_scene(session)
-    else:
-        _apply_scene(session, chosen)
-        preview = provider.fetch_preview(
-            PreviewRequest(
-                bbox=location.bbox,
-                scene=chosen,
-                width=_preview_width(),
-                height=_preview_height(),
-            )
-        )
+    if chosen is not None:
         if not preview:
-            raise EngineUnavailableError("影像预览为空")
-        pil = Image.open(BytesIO(preview))
-        pil.load()
-        image_id, path = put_image(pil, source_id=chosen.scene_id, suffix="png", ctx=ctx)
+            raise EngineUnavailableError("影像预览为空", "invalid_response")
+        try:
+            with Image.open(BytesIO(preview)) as encoded:
+                pil = encoded.copy()
+        except OSError as exc:
+            raise EngineUnavailableError("卫星影像预览无法解码", "invalid_response") from exc
+        if (control := current_call.get()) is not None:
+            control.provider_stage = None
+        with pil:
+            image_id, path = put_image(pil, source_id=chosen.scene_id, suffix="png", ctx=ctx)
         session.image_id = image_id
         artifacts = {"image_ids": [image_id], "images": {image_id: str(path)}}
     _store_session(ctx, session)
@@ -1602,7 +1666,15 @@ def _resolve_provider(ctx: RuntimeContext | None) -> SatelliteImageryProvider:
     name = _env_value("SATELLITE_PROVIDER", _PROVIDER_COPERNICUS).lower()
     if name not in _COPERNICUS_ALIASES:
         raise EngineUnavailableError(f"未知 SATELLITE_PROVIDER: {name}")
-    return _build_copernicus_provider()
+    resources = extras.get("_mcp_resources")
+    if resources is None:
+        return _build_copernicus_provider()
+    if _MCP_PROVIDER_KEY not in extras:
+        provider = _build_copernicus_provider()
+        extras[_MCP_PROVIDER_KEY] = provider
+        resources.callback(extras.pop, _MCP_PROVIDER_KEY, None)
+        resources.callback(provider.close)
+    return extras[_MCP_PROVIDER_KEY]
 
 def _build_copernicus_provider() -> CopernicusProvider:
     client_id = os.environ.get("COPERNICUS_CLIENT_ID", "").strip()
@@ -1684,31 +1756,136 @@ def _http_bytes(
     body: bytes | None,
     timeout_sec: float,
     error_prefix: str,
+    data_session: requests.Session | None = None,
 ) -> bytes:
-    """登录、目录和预览请求。连接中断或超时再试两次；HTTP 状态错误立即失败。"""
+    """目录检索可重放；获取令牌和计费预览仅在确认尚未发送时重连。"""
 
     if not url:
         raise EngineUnavailableError(f"{error_prefix} 缺少 URL")
-    last_transport: BaseException | None = None
+    control = current_call.get()
+    stage = _HTTP_STAGES.get(error_prefix)
+    if control:
+        control.provider_stage = stage
+    deadline = time.monotonic() + timeout_sec
+    if control and control.deadline is not None:
+        deadline = min(deadline, control.deadline)
+    diagnostics = {"provider": _PROVIDER_COPERNICUS, "stage": stage,
+                   "endpoint_host": urllib.parse.urlsplit(url).hostname, "retry_count": 0}
+    previous_error = None
     for attempt in range(_HTTP_ATTEMPTS):
-        request = urllib.request.Request(url, data=body, method=method)
-        for key, value in headers.items():
-            request.add_header(key, value)
+        if control and (stopped := control.stop_reason()):
+            raise EngineUnavailableError(*stopped, diagnostics=diagnostics)
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise EngineUnavailableError(f"{error_prefix} 超时", "timeout", diagnostics=diagnostics)
+        if previous_error and control:
+            control.record_retry(previous_error)
+        diagnostics.update(retry_count=attempt, transport_stage="before_headers")
+        request = None
         try:
-            with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-                return bytes(response.read())
+            if data_session is None:
+                request = urllib.request.Request(url, data=body, method=method)
+                for key, value in headers.items():
+                    request.add_unredirected_header(key, value)
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    diagnostics["transport_stage"] = "read_body"
+                    payload = bytes(response.read())
+            else:
+                with data_session.request(
+                    method, url, headers=headers, data=body, timeout=timeout,
+                    stream=True, allow_redirects=False,
+                ) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise _http_status_error(error_prefix, response.status_code, diagnostics)
+                    diagnostics["transport_stage"] = "read_body"
+                    chunks = []
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if control and (stopped := control.stop_reason()):
+                            raise EngineUnavailableError(*stopped, diagnostics=diagnostics)
+                        if time.monotonic() >= deadline:
+                            raise EngineUnavailableError(f"{error_prefix} 超时", "timeout", diagnostics=diagnostics)
+                        chunks.append(chunk)
+                    payload = b"".join(chunks)
+            if control and (stopped := control.stop_reason()):
+                raise EngineUnavailableError(*stopped, diagnostics=diagnostics)
+            if time.monotonic() >= deadline:
+                raise EngineUnavailableError(f"{error_prefix} 超时", "timeout", diagnostics=diagnostics)
+            return payload
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-            raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}: {detail[:200]}") from exc
-        except urllib.error.URLError as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise EngineUnavailableError(f"{error_prefix} 网络失败: {exc.reason}") from exc
-        except (TimeoutError, OSError) as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
-    raise EngineUnavailableError(f"{error_prefix} 网络失败: {last_transport}")
+            exc.close()
+            raise _http_status_error(error_prefix, exc.code, diagnostics) from None
+        except (OSError, http.client.HTTPException) as exc:
+            code, detail = _classify_satellite_transport(exc)
+            transient = code in {"timeout", "tls_eof", "remote_disconnected", "dns_resolution_failed", "connection_refused", "connect_failed"}
+            if not transient or attempt + 1 >= _HTTP_ATTEMPTS:
+                raise EngineUnavailableError(f"{error_prefix}：{detail}", code, diagnostics=diagnostics) from None
+            if stage != "catalog" and (diagnostics["transport_stage"] == "read_body" or getattr(request, "redirect_dict", None)
+                                       or not _confirmed_before_send(exc)):
+                raise EngineUnavailableError(f"{error_prefix}：{detail}", code, diagnostics=diagnostics) from None
+            previous_error = {**diagnostics, "error_code": code}
+            delay = min(0.25 * (attempt + 1), max(0.0, deadline - time.monotonic()))
+            (control.cancelled.wait if control else time.sleep)(delay)
+    raise AssertionError("Copernicus request loop ended without a response")
+
+def _http_status_error(error_prefix: str, status: int, diagnostics: dict[str, Any]) -> EngineUnavailableError:
+    code = {401: "authentication_failed", 403: "permission_denied", 429: "rate_limited"}.get(status, "provider_error")
+    return EngineUnavailableError(f"{error_prefix} HTTP {status}", code,
+                                  diagnostics={**diagnostics, "transport_stage": "response", "http_status": status})
+
+
+def _request_causes(exc: BaseException) -> Iterator[BaseException]:
+    """Walk requests and urllib3 exceptions without serializing request details."""
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        cause = pending.pop()
+        if id(cause) in seen:
+            continue
+        seen.add(id(cause))
+        yield cause
+        pending.extend(
+            item for item in (cause.__cause__, getattr(cause, "reason", None), *cause.args)
+            if isinstance(item, BaseException)
+        )
+
+
+def _confirmed_before_send(exc: BaseException) -> bool:
+    if not isinstance(exc, requests.exceptions.RequestException):
+        return failed_before_send(exc)
+    for cause in _request_causes(exc):
+        if isinstance(cause, (requests.exceptions.ConnectTimeout, ConnectTimeoutError)) or failed_before_send(cause):
+            return True
+        trace = cause.__traceback__
+        while trace:
+            frame = trace.tb_frame
+            if frame.f_globals.get("__name__") == "urllib3.connection" and frame.f_code.co_name == "connect":
+                return True
+            trace = trace.tb_next
+    return False
+
+
+def _classify_satellite_transport(exc: OSError | http.client.HTTPException) -> tuple[str, str]:
+    if not isinstance(exc, requests.exceptions.RequestException):
+        return classify_network_error(exc)
+    if isinstance(exc, requests.exceptions.Timeout):
+        return classify_network_error(TimeoutError())
+    connect_failed = False
+    for cause in _request_causes(exc):
+        if isinstance(cause, ReadTimeoutError):
+            return classify_network_error(TimeoutError())
+        code, detail = classify_network_error(cause)
+        if code != "network_error":
+            return code, detail
+        if isinstance(cause, ConnectTimeoutError) and not isinstance(cause, NewConnectionError):
+            return classify_network_error(TimeoutError())
+        if isinstance(cause, NewConnectionError):
+            connect_failed = True
+    if connect_failed:
+        return "connect_failed", "无法建立连接"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "tls_error", "TLS 协议错误"
+    return classify_network_error(exc)
+
 
 def _optional_str(raw: Any) -> str | None:
     if isinstance(raw, str) and raw.strip():
@@ -1752,5 +1929,5 @@ def _strip_forbidden(value: Any) -> Any:
         return [_strip_forbidden(item) for item in value]
     return value
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics)

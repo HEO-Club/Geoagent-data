@@ -16,7 +16,8 @@ def execute(
     """执行明确区域内的受限 POI 浏览。"""
 
     extras = ctx.extras if ctx is not None else {}
-    if extras.get("overpass_client") is not None or extras.get("geocode_client") is not None:
+    use_injected_osm = extras.get("overpass_client") is not None or extras.get("geocode_client") is not None
+    if use_injected_osm and not (inputs.get("provider") or inputs.get("country_code")):
         from tool.poi_search._search import execute_browse
 
         return execute_browse(purpose=purpose, inputs=inputs, ctx=ctx)

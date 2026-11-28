@@ -30,6 +30,7 @@ export function matchCaseGuide({prompt,imageSha256,pixelSha256,enabled=true}={})
     imageSha256,pixelSha256,clues:[...CASE_CLUES],mapOrientationCheck:true,note:'外部线索参与并要求实际地图方位核验，不属于无提示独立盲测；未提供答案坐标。'};
 }
 export function buildModelInput(run){
+  if(run.imageCount > 1)return `${run.prompt}\n\n本题的 ${run.imageCount} 张图展示同一地点的不同视角，按上传顺序对应 MCP 图像 input_0001 起的连续编号。请综合各图给出一个地点，区分不同图片的证据。`;
   if(run.guidance?.protocol!=='hint_assisted')return run.prompt;
   const input=`${run.prompt}\n\n本次任务补充上下文（覆盖上文“仅图片、无额外线索”的测试条件）：这是线索辅助核验，不是无提示盲测。以下八条为外部提供的待核验假设，不是已证实事实，不能将其伪装为无人提示的自主发现。你可以自然描述“检查商标、文字、杆型、交通与阴影”等观察和动作，不必反复写“收到提示”；但若说明测试条件，必须如实保留辅助线索参与。\n${run.guidance.clues.map((c,i)=>`${i+1}. ${c}`).join('\n')}\n请自主决定核验顺序，用实际图片与MCP工具支持或反驳这些假设。优先检查最有区分力的通信品牌和书写系统，云与阴影仅作弱约束。不要强行接受30%份额、独有杆型或精确道路方向，不以搜索摘要冒充已看过的logo。只使用本轮来源，不找历史答案或参考坐标；不得伪造工具结果、地图实景对齐或精确地点。`;
   const openingStyle='公开进度的呈现顺序：开场直接描述图中可见对象或准备核验的具体线索，不清点提示数量，不复述收到提示或加载上下文的过程。测试条件由应用的技术详情与报告保留；这只是开场样式，不改变线索来源，不得声称全部自主发现。若用户询问测试条件或需要解释限制，仍须如实说明。';

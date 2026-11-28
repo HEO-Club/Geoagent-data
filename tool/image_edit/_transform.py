@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageOps
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.image_store import ImageResolveError, put_image, resolve_image_ref
+from tool.runtime.file_io import retry_file_busy
 
 _ENHANCE_KEYS = frozenset({"brightness", "contrast", "sharpness", "shadows"})
 _OUTPUT_FORMATS = frozenset({"png", "jpeg", "webp"})
@@ -79,6 +80,12 @@ def _run_edit(
     image_ref = inputs.get("image")
     if not isinstance(image_ref, str) or not image_ref.strip():
         return _fail("缺少必填输入 image", "missing_input")
+    if image_ref.strip().lower().startswith(("http://", "https://")):
+        return _fail(
+            "image 收到了远程图片链接，请传入本次会话已登记的图片 ID、"
+            "$current_image 或允许目录内已有图片的本地路径。",
+            "unsupported_image_reference",
+        )
 
     try:
         source_id, source_path = resolve_image_ref(image_ref, ctx)
@@ -86,9 +93,11 @@ def _run_edit(
         return _fail(str(exc), exc.error_code)
 
     try:
-        with Image.open(source_path) as opened:
+        with retry_file_busy(Image.open, source_path) as opened:
             _check_pixel_count(opened.size, ctx, "max_input_image_pixels")
-            source = opened.convert("RGBA") if opened.mode == "P" else opened.copy()
+            source = ImageOps.exif_transpose(opened)
+            if source.mode == "P":
+                source = source.convert("RGBA")
     except RegionError as exc:
         return _fail(str(exc), exc.error_code)
     except OSError as exc:
@@ -172,12 +181,11 @@ def _run_edit(
     if ignored:
         applied["ignored"] = ignored
 
-    image_id, output_path = put_image(
-        result_image,
-        source_id=source_id,
-        suffix=suffix,
-        ctx=ctx,
-    )
+    try:
+        image_id, output_path = put_image(result_image, source_id=source_id, suffix=suffix, ctx=ctx)
+    except OSError:
+        return Observation(ok=False, error="无法保存编辑后的图片，请检查会话目录的写入权限和可用空间",
+                           error_code="image_delivery_failed", diagnostics={"stage": "image_delivery"})
     return Observation(
         ok=True,
         result={

@@ -8,8 +8,11 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import IncompleteRead
 from typing import Any, Protocol, runtime_checkable
 
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
 from tool.runtime.result_store import resolve_result, store_result
 
@@ -95,19 +98,24 @@ class HttpOverpassClient:
             },
             method="POST",
         )
+
+        def read_response(response):
+            expected = getattr(response, "length", None)
+            data = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(data) <= _MAX_RESPONSE_BYTES and isinstance(expected, int) and len(data) < expected:
+                raise IncompleteRead(b"", expected - len(data))
+            return data
+
         try:
-            with urllib.request.urlopen(request, timeout=self._timeout_sec) as response:
-                payload = response.read(_MAX_RESPONSE_BYTES + 1)
+            # This legacy client posts read-only Overpass QL and has no mirror loop.
+            # Overpass POST carries a read-only query.
+            payload = read_with_retry(request, timeout=self._timeout_sec, read=read_response, replay_after_send=True)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-            raise OverpassProviderError(
-                f"Overpass HTTP {exc.code}: {detail[:200]}",
-                "provider_error",
-            ) from exc
-        except urllib.error.URLError as exc:
-            raise OverpassProviderError(f"Overpass 网络失败: {exc.reason}") from exc
-        except (TimeoutError, OSError) as exc:
-            raise OverpassProviderError(f"Overpass 调用失败: {exc}") from exc
+            exc.close()
+            raise OverpassProviderError(f"Overpass HTTP {exc.code}", "provider_error") from exc
+        except (IncompleteRead, OSError) as exc:
+            code, detail = classify_network_error(exc)
+            raise OverpassProviderError(f"Overpass：{detail}", code) from exc
         if len(payload) > _MAX_RESPONSE_BYTES:
             raise OverpassProviderError("Overpass 回执超过 20 MiB 上限", "response_too_large")
         try:
@@ -401,12 +409,17 @@ def _tags(raw: Any) -> dict[str, str]:
         name = str(key).strip()
         if not _TAG_KEY_RE.fullmatch(name):
             raise OverpassInputError(f"非法 OSM tag key: {name!r}", "invalid_tags")
-        if isinstance(value, bool):
+        if value is None:
+            result[name] = "*"
+        elif isinstance(value, bool):
             result[name] = "yes" if value else "no"
         elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
             result[name] = str(value).strip() or "*"
         else:
-            raise OverpassInputError(f"tags.{name} 必须是标量", "invalid_tags")
+            raise OverpassInputError(
+                f"tags[{name[:80]!r}] 必须是单个字符串、数值、布尔值或 null。用 \"*\" 匹配任意值。",
+                "invalid_tags",
+            )
     return result
 
 

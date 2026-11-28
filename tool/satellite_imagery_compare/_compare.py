@@ -14,6 +14,7 @@ from PIL import Image
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.image_store import ImageResolveError, put_image, resolve_image_ref
+from tool.runtime.file_io import retry_file_busy
 from tool.satellite_imagery_query._query import (
     EngineUnavailableError,
     SatelliteInputError,
@@ -30,12 +31,13 @@ _CURRENT_IMAGE_REF = "$current_image"
 _PIXEL_CHANGE_THRESHOLD = 25
 _MAX_CHANGE_REGIONS = 8
 _MIN_CHANGE_AREA = 16
+_MIN_VALID_OVERLAP_RATIO = 0.20
 _CLOUD_COVER_HIGH = 30.0
 _GSD_RATIO_MIN = 2.0
 _SEASON_SPREAD_MONTHS = 3
 _ASSUMPTIONS = [
     "像素差和相似度是证据，不能直接写成建筑拆除、水位上涨或地点相同",
-    "云层、阴影、季节物候和水体颜色可造成伪变化，本实现未做 SCL/NDVI 掩膜",
+    "云层、阴影、季节物候和水体颜色可造成伪变化",
     "当前按 Copernicus 真彩预览的同一输出网格对齐，未使用 Rasterio/GDAL 重投影",
     "未调用视觉模型解释变化区域",
 ]
@@ -103,15 +105,30 @@ def execute_compare_time(
         if len(captures) < 2:
             return _fail("可比较影像不足两个时相", "insufficient_imagery")
         captures.sort(key=_capture_sort_key)
-        pairs, pair_artifacts, any_resampled = _diff_pairs(captures, ctx)
+        pairs, skipped_pairs, pair_artifacts = _diff_pairs(captures, ctx)
+        if not pairs:
+            best_overlap = max(pair["valid_overlap_ratio"] for pair in skipped_pairs)
+            return _fail(
+                f"有效像素共同覆盖最高为 {best_overlap:.1%}，低于 {_MIN_VALID_OVERLAP_RATIO:.0%}",
+                "insufficient_imagery",
+            )
         conditions = _compare_conditions(captures)
+        conditions["min_valid_overlap_ratio"] = _MIN_VALID_OVERLAP_RATIO
+        conditions["quality_mask_complete"] = all(
+            pair["quality_mask"] == "both" for pair in [*pairs, *skipped_pairs]
+        )
+        if not conditions["quality_mask_complete"]:
+            conditions["notes"].append("部分预览缺少像素质量掩膜，无法核验全部差异像素的有效性")
+        if skipped_pairs:
+            conditions["comparable"] = False
+            conditions["notes"].append("部分时相对的有效像素共同覆盖不足，已跳过差异计算")
         applied: dict[str, Any] = {
             "area": area,
             "times": [spec.applied for _, spec in time_items],
         }
         if inputs.get("comparison") not in (None, ""):
             applied["comparison"] = inputs.get("comparison")
-        if any_resampled:
+        if any(pair["resampled"] for pair in pairs):
             applied["resampled"] = True
         return _ok(
             _OP_TIME,
@@ -119,6 +136,7 @@ def execute_compare_time(
             extra={
                 "comparable": conditions["comparable"],
                 "pairs": pairs,
+                "skipped_pairs": skipped_pairs,
                 "conditions": conditions,
             },
             applied=applied,
@@ -376,37 +394,38 @@ def _retrieve_scene(
     )
 
 
-def _open_rgb(capture: CapturedScene, ctx: RuntimeContext | None) -> Image.Image:
-    if capture.path is not None and capture.path.is_file():
-        with Image.open(capture.path) as opened:
-            return opened.convert("RGB")
-    _image_id, path = resolve_image_ref(capture.image_id, ctx)
-    with Image.open(path) as opened:
-        return opened.convert("RGB")
+def _open_preview(capture: CapturedScene, ctx: RuntimeContext | None) -> Image.Image:
+    path = capture.path
+    if path is None or not path.is_file():
+        _image_id, path = resolve_image_ref(capture.image_id, ctx)
+    with retry_file_busy(Image.open, path) as opened:
+        has_alpha = "A" in opened.getbands() or "transparency" in opened.info
+        return opened.convert("RGBA" if has_alpha else "RGB")
 
 
 def _diff_pairs(
     captures: list[CapturedScene],
     ctx: RuntimeContext | None,
-) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     reference = captures[0]
-    ref_image = _open_rgb(reference, ctx)
+    ref_image = _open_preview(reference, ctx)
     pairs: list[dict[str, Any]] = []
+    skipped_pairs: list[dict[str, Any]] = []
     artifacts = _source_artifacts(captures)
-    any_resampled = False
     for other in captures[1:]:
-        other_image = _open_rgb(other, ctx)
-        pair, pair_arts, resampled = _pixel_diff(
+        pair, pair_artifacts = _pixel_diff(
             ref_image,
-            other_image,
+            _open_preview(other, ctx),
             image_id_a=reference.image_id,
             image_id_b=other.image_id,
             ctx=ctx,
         )
+        if pair_artifacts is None:
+            skipped_pairs.append(pair)
+            continue
         pairs.append(pair)
-        any_resampled = any_resampled or resampled
-        _merge_artifacts(artifacts, pair_arts)
-    return pairs, artifacts, any_resampled
+        _merge_artifacts(artifacts, pair_artifacts)
+    return pairs, skipped_pairs, artifacts
 
 
 def _pixel_diff(
@@ -416,44 +435,71 @@ def _pixel_diff(
     image_id_a: str,
     image_id_b: str,
     ctx: RuntimeContext | None,
-) -> tuple[dict[str, Any], dict[str, Any], bool]:
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    alpha_a = image_a.getchannel("A") if image_a.mode == "RGBA" else None
+    alpha_b = image_b.getchannel("A") if image_b.mode == "RGBA" else None
     rgb_a = image_a.convert("RGB")
-    rgb_b = image_b.convert("RGB")
-    resampled = False
-    if rgb_a.size != rgb_b.size:
-        rgb_b = rgb_b.resize(rgb_a.size, Image.Resampling.BILINEAR)
-        resampled = True
-    arr_a = np.asarray(rgb_a, dtype=np.int16)
-    arr_b = np.asarray(rgb_b, dtype=np.int16)
-    diff = np.abs(arr_a - arr_b)
-    mae = float(diff.mean())
+    resampled = rgb_a.size != image_b.size
+    if resampled and alpha_b is not None:
+        alpha_b = alpha_b.resize(rgb_a.size, Image.Resampling.NEAREST)
+        # Premultiply RGB to keep transparent source pixels out of the bilinear interpolation.
+        resized = image_b.convert("RGBa").resize(rgb_a.size, Image.Resampling.BILINEAR)
+        rgb_b = resized.convert("RGBA").convert("RGB")
+    elif resampled:
+        rgb_b = image_b.resize(rgb_a.size, Image.Resampling.BILINEAR)
+    else:
+        rgb_b = image_b.convert("RGB")
+
+    valid = np.ones((rgb_a.height, rgb_a.width), dtype=bool)
+    available_masks = [alpha for alpha in (alpha_a, alpha_b) if alpha is not None]
+    for alpha in available_masks:
+        valid &= np.asarray(alpha) > 0
+    valid_pixel_count = int(valid.sum())
+    overlap = valid_pixel_count / valid.size if available_masks else None
+    pair = {
+        "image_a": image_id_a,
+        "image_b": image_id_b,
+        "resampled": resampled,
+        "quality_mask": ("unavailable", "partial", "both")[len(available_masks)],
+        "valid_overlap_ratio": overlap,
+        "valid_pixel_count": valid_pixel_count if available_masks else None,
+        "total_pixel_count": valid.size,
+    }
+    if overlap is not None and overlap < _MIN_VALID_OVERLAP_RATIO:
+        return pair, None
+
+    arr_a = np.asarray(rgb_a)
+    arr_b = np.asarray(rgb_b)
+    diff = np.abs(arr_a.astype(np.int16) - arr_b.astype(np.int16))
+    diff[~valid] = 0
     channel_max = diff.max(axis=2)
-    changed_ratio = float((channel_max > _PIXEL_CHANGE_THRESHOLD).mean())
-    bgr_a = cv2.cvtColor(np.asarray(rgb_a), cv2.COLOR_RGB2BGR)
-    bgr_b = cv2.cvtColor(np.asarray(rgb_b), cv2.COLOR_RGB2BGR)
-    overlay = cv2.addWeighted(bgr_a, 0.5, bgr_b, 0.5, 0.0)
+    overlay = cv2.addWeighted(arr_a, 0.5, arr_b, 0.5, 0.0)
+    overlay[~valid] = 0
+    overlay_image = Image.fromarray(overlay)
+    diff_image = Image.fromarray(diff.astype(np.uint8))
+    if available_masks:
+        mask_image = Image.fromarray(valid.astype(np.uint8) * 255)
+        overlay_image.putalpha(mask_image)
+        diff_image.putalpha(mask_image)
     overlay_id, overlay_path = put_image(
-        Image.fromarray(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB)),
+        overlay_image,
         source_id=image_id_a,
         suffix="png",
         ctx=ctx,
     )
     diff_id, diff_path = put_image(
-        Image.fromarray(np.clip(diff, 0, 255).astype(np.uint8), mode="RGB"),
+        diff_image,
         source_id=image_id_a,
         suffix="png",
         ctx=ctx,
     )
-    pair = {
-        "image_a": image_id_a,
-        "image_b": image_id_b,
-        "mae": mae,
-        "changed_ratio": changed_ratio,
+    pair.update({
+        "mae": float(diff[valid].mean()),
+        "changed_ratio": float((channel_max[valid] > _PIXEL_CHANGE_THRESHOLD).mean()),
         "change_regions": _change_regions(channel_max),
         "overlay_image_id": overlay_id,
         "diff_image_id": diff_id,
-        "resampled": resampled,
-    }
+    })
     artifacts = {
         "overlay_image_id": overlay_id,
         "image_path": str(overlay_path),
@@ -462,7 +508,7 @@ def _pixel_diff(
         overlay_id: str(overlay_path),
         diff_id: str(diff_path),
     }
-    return pair, artifacts, resampled
+    return pair, artifacts
 
 
 def _change_regions(channel_max: np.ndarray) -> list[list[int]]:
@@ -484,13 +530,13 @@ def _score_candidates(
     template: ParsedTemplate,
     ctx: RuntimeContext | None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    images = [_open_rgb(item, ctx) for item in captures]
+    images = [_open_preview(item, ctx).convert("RGB") for item in captures]
     artifacts: dict[str, Any] = {}
     scores: list[float]
     pairwise: list[dict[str, Any]] = []
     if template.kind == "image" and template.image_ref:
         template_id, template_path = resolve_image_ref(template.image_ref, ctx)
-        with Image.open(template_path) as opened:
+        with retry_file_busy(Image.open, template_path) as opened:
             template_image = opened.convert("RGB")
         artifacts["template_image_id"] = template_id
         scores = [_image_template_score(template_image, item) for item in images]

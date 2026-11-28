@@ -987,11 +987,11 @@ def _operation_schemas() -> dict[tuple[str, str], ToolInputSchema]:
         [_image(), _region(), _field("code_types", "请求的编码类型；当前可执行值为 qr。", type="array", item_type="string", aliases=["编码类型", "types"], example=["qr"])],
     )
     schemas[("reverse_image_search", "search")] = _schema(
-        "提交完整图片到 SerpAPI Google Lens。不选择其他搜图引擎。",
+        "提交完整图片进行相似图搜索。",
         [_image(), _field("top_k", "最多返回结果数。", type="integer", aliases=["结果数", "limit"], minimum=1, maximum=100, example=10)],
     )
     schemas[("reverse_image_search", "search_crop")] = _schema(
-        "提交指定裁剪区域到 SerpAPI Google Lens。不选择其他搜图引擎。",
+        "提交指定裁剪区域进行相似图搜索。",
         [_image(), _region(required=True), _field("top_k", "最多返回结果数。", type="integer", aliases=["结果数", "limit"], minimum=1, maximum=100)],
     )
 
@@ -1006,20 +1006,34 @@ def _operation_schemas() -> dict[tuple[str, str], ToolInputSchema]:
     )
     schemas[("web_search", "open_result")] = _schema(
         "打开已返回的网页结果并读取内容。",
-        [_field("url", "目标网页 URL。", aliases=["链接", "网址"]), _field("result_id", "前一步搜索结果 ID。", aliases=["结果ID", "搜索结果", "id"]), _field("extract", "需要抽取的内容范围。", type="string_or_array", aliases=["抽取项", "字段"])],
+        [
+            _field("url", "目标网页 URL。", aliases=["链接", "网址"]),
+            _field("result_id", "本次会话中网页搜索返回的结果 ID。", aliases=["结果ID", "搜索结果", "id"]),
+            _field("extract", "需要抽取的内容范围。", type="string_or_array", aliases=["抽取项", "字段"]),
+            _field("fallback_for", "补读同一线索的独立公开来源时，传原页回执中的 read_ref，并用 result_id 指定另一来源。每个原页最多补读一次。",
+                   acquisition_hint="仅在原页回执建议换来源时使用其 read_ref 原值。优先从已有搜索结果选择相关 HTML 正文。"),
+        ],
         required_any=[["url", "result_id"]],
     )
 
     # map_query
+    poi_provider_fields = [
+        _field("provider", "POI 数据源。auto 按 country_code 或坐标选源，中国大陆用高德，海外用 Overpass；缺少地域信息时读取 POI_DEFAULT_PROVIDER 或沿用运行环境默认值。", allowed_values=["auto", "amap", "overpass"]),
+        _field("country_code", "目标国家或地区的两位代码，例如 CN、JP、HK。用于名称查询时自动选源。", example="JP"),
+    ]
     schemas[("map_query", "poi_search")] = _schema(
-        "按名称关键词或高德 POI 类型码搜索兴趣点；结果是候选，不是最终地点。不按 OSM 标签检索地物，桥梁、河流、道路用 osm_query。",
-        [_area(), _field("query", "兴趣点名称关键词，按名称匹配。不是地物类型；桥梁、河流、道路、山、塔等地理特征用 osm_query。", type="string_or_array", aliases=["关键词", "检索词", "查询词", "检索对象", "对象", "目标", "material", "keywords", "问题", "q", "search_query"], example="梅林大桥"), _field("bbox", "WGS84 查询框 [west,south,east,north]。", type="array", item_type="number", aliases=["边界框", "bounds"]), _field("center", "WGS84 中心坐标 [lat,lon]，与 radius_m 配合。", type="location", aliases=["中心", "中心点"]), _field("categories", "高德 POI 类型码，原样作为 types 提交。不映射 OSM 标签，不能把「桥梁」「河流」写成地物检索。", type="string_or_array", aliases=["类别", "类型", "poi_type"]), _field("filters", "本 operation 不读取该字段，不能当作 OSM tag。对已有候选做名称、分页或详情筛选时使用 browse。", type="object", aliases=["筛选条件"]), _field("radius_m", "以中心点检索时的半径（米）。", type="number", aliases=["半径", "radius"], minimum=0), _field("language", "名称结果语言代码。", aliases=["语言", "lang"]), _field("top_k", "最多返回候选数。", type="integer", aliases=["结果数", "limit"], minimum=1, maximum=200)],
-        required_any=[["area", "query", "categories"]],
+        "按名称或周边范围查找候选兴趣点。海外名称查询可用 country_code 或 provider=overpass 选源；已有范围时传 bbox 或中心点与半径。桥梁、河流、道路等地物用 osm_query。",
+        [*poi_provider_fields, _area(), _field("query", "按名称检索兴趣点，如东京塔。按地物类型找桥梁、河流、道路等时用 osm_query。", type="string_or_array", aliases=["关键词", "检索词", "查询词", "检索对象", "对象", "目标", "material", "keywords", "问题", "q", "search_query"], example="Tokyo Tower"), _field("bbox", "WGS84 查询框 [west,south,east,north]。", type="array", item_type="number", aliases=["边界框", "bounds"]), _field("center", "WGS84 中心点用 {lat,lon} 或数值数组 [lat,lon]（纬度、经度），可配 radius_m。地名传 area。", type="location", aliases=["中心", "中心点"]), _field("categories", "Overpass 支持已知兴趣点类别（如 cafe、museum）；高德使用 POI 类型码。地物标签请用 osm_query。", type="string_or_array", aliases=["类别", "类型", "poi_type"]), _field("filters", "本 operation 不读取该字段，不能当作 OSM tag。对已有候选做名称、分页或详情筛选时使用 browse。", type="object", aliases=["筛选条件"]), _field("radius_m", "以中心点检索时的半径（米）。", type="number", aliases=["半径", "radius"], minimum=0), _field("language", "名称结果语言代码。", aliases=["语言", "lang"]), _field("top_k", "最多返回候选数。", type="integer", aliases=["结果数", "limit"], minimum=1, maximum=200)],
+        required_any=[["area", "query", "categories", "center", "bbox"]],
     )
     schemas[("map_query", "geocode")] = _schema(
         "在地名、地址和坐标表达之间转换。",
         [_field("query", "正向查询使用地名/地址，反向查询使用 [lat,lon] 或坐标对象。", type="location", required=True, requirement_level="semantic", aliases=["检索词", "地点", "地址", "坐标", "q"], example="郑州黄河文化公园"), _area(), _field("direction", "正向或反向地理编码；auto 根据 query 形状判断。", aliases=["方向", "mode"], allowed_values=["forward", "reverse", "auto"], example="auto"), _field("language", "候选名称的语言代码。", aliases=["语言", "lang"]), _field("top_k", "每个正向查询最多返回候选数。", type="integer", aliases=["结果数", "limit"], minimum=1, maximum=10, example=5)],
     )
+    schemas[("map_query", "geocode")].fields.extend([
+        _field("country_code", "目标国家或地区的两位代码，用于海外选源。", example="KH"),
+        _field("provider", "默认配置下，auto 对明确的中国大陆地点使用高德，对海外地点和地区不明的地名使用 OpenCage。可用 country_code 或 area 消除同名歧义，global 显式使用 OpenCage。", allowed_values=["auto", "global", "amap", "nominatim", "serpapi_maps"]),
+    ])
     schemas[("map_query", "route")] = _schema(
         "查询两点或多点之间的道路与路线关系。",
         [_field("origin", "路线起点。", type="string_or_object", required=True, aliases=["起点", "from"]), _field("destination", "路线终点。", type="string_or_object", required=True, aliases=["终点", "to"]), _field("waypoints", "可选途经点。", type="array", aliases=["途经点", "via"]), _field("travel_mode", "出行方式。", aliases=["交通方式", "mode"], allowed_values=["drive", "walk", "bike", "transit", "any"])],
@@ -1029,8 +1043,8 @@ def _operation_schemas() -> dict[tuple[str, str], ToolInputSchema]:
         [_area(required=True), _field("layers", "需要加载的一个或多个图层。", type="string_or_array", required=True, aliases=["图层", "数据层", "layer", "地图类型"], example=["hydrology"]), _time_range(), _field("provider", "地图或数据服务提供方。", aliases=["数据源", "服务"] )],
     )
     schemas[("map_query", "browse")] = _schema(
-        "浏览已有兴趣点候选，或在明确区域内按名称重新检索。不按 OSM 标签检索地物；桥梁、河流、道路用 osm_query。",
-        [_area(), _field("bbox", "WGS84 查询框 [west,south,east,north]。", type="array", item_type="number", aliases=["边界框", "bounds"]), _field("center", "WGS84 中心坐标 [lat,lon]，与 radius_m 配合。", type="location", aliases=["中心", "中心点"]), _field("query", "兴趣点名称关键词，按名称匹配。不是地物类型；桥梁、河流、道路、山、塔等地理特征用 osm_query。", type="string_or_array", aliases=["关键词", "检索词", "查询词", "检索对象", "对象", "目标", "material", "keywords", "问题", "q", "search_query"], example="梅林大桥"), _field("categories", "本 operation 不读取该字段。类别筛选写在 filters.category，不映射 OSM 标签。", type="string_or_array", aliases=["类别", "类型", "poi_type"]), _field("filters", "对已有候选做本地筛选，可用 name、category、page、offset、poi_id 或 expand。不是 OSM tag。", type="object", aliases=["筛选条件", "条件"]), _field("radius_m", "中心点查询半径（米）。", type="number", aliases=["半径", "radius"], minimum=0), _field("top_k", "最多返回候选数。", type="integer", aliases=["结果数", "limit"], minimum=1, maximum=200)],
+        "浏览已有兴趣点候选，或在明确区域内按名称或类别重新检索。桥梁、河流、道路用 osm_query。",
+        [*poi_provider_fields, _area(), _field("bbox", "WGS84 查询框 [west,south,east,north]。", type="array", item_type="number", aliases=["边界框", "bounds"]), _field("center", "WGS84 中心点用 {lat,lon} 或数值数组 [lat,lon]（纬度、经度），可配 radius_m。地名传 area。", type="location", aliases=["中心", "中心点"]), _field("query", "按名称检索兴趣点，如东京塔。按地物类型找桥梁、河流、道路等时用 osm_query。", type="string_or_array", aliases=["关键词", "检索词", "查询词", "检索对象", "对象", "目标", "material", "keywords", "问题", "q", "search_query"], example="Tokyo Tower"), _field("categories", "重新检索时使用 Overpass 兴趣点类别或高德类型码。筛选已有候选时用 filters.category。", type="string_or_array", aliases=["类别", "类型", "poi_type"]), _field("filters", "对已有候选做本地筛选，可用 name、category、page、offset、poi_id 或 expand。不是 OSM tag。", type="object", aliases=["筛选条件", "条件"]), _field("radius_m", "中心点查询半径（米）。", type="number", aliases=["半径", "radius"], minimum=0), _field("top_k", "最多返回候选数。", type="integer", aliases=["结果数", "limit"], minimum=1, maximum=200)],
         required_any=[["area", "bbox", "center"]],
     )
 
@@ -1055,18 +1069,19 @@ def _operation_schemas() -> dict[tuple[str, str], ToolInputSchema]:
         required_any=[["source_result", "area", "bbox"]],
     )
     schemas[("streetview_query", "open")] = _schema(
-        "打开指定地点或坐标的街景。纯地名由本工具内部 geocode。",
+        "按 WGS84 坐标查找附近全景。传地名时先解析地点；海外地名可用 country_code 提示 Google Places。",
         [
             _field(
                 "area",
-                "打开地点：可为标准地名、行政区、bbox 或中心点加半径。纯地名由本工具内部 geocode，不必先单独调用 geocode。",
+                "可传完整地名、WGS84 bbox [west,south,east,north] 或 {lat,lon,radius_m}。中心点对象可省略半径。",
                 type="location",
                 aliases=["区域", "地区", "地点", "候选区域", "检索范围", "搜索区域", "省域范围", "region", "target_area", "search_area", "sample_area", "location", "cities", "target"],
-                example="江西赣州市赣县区梅林大桥附近",
+                example="江西赣州市赣县区Tokyo Tower附近",
                 context_sources=["active_area"],
             ),
-            _field("coordinates", "WGS84 坐标。不接受地名。", type="array", item_type="number", aliases=["坐标", "latlon", "point"]),
-            _field("provider", "街景服务提供方。", aliases=["服务", "数据源"]),
+            _field("coordinates", "输入必须是真实坐标。WGS84 数值数组顺序为 [lon,lat]（经度、纬度），前置结果中的 {lat,lon} 对象可直接传给 area。", type="array", item_type="number", aliases=["坐标", "latlon", "point"]),
+            _field("provider", "街景服务可选 auto、baidu、google、mapillary。auto 根据坐标在中国大陆选百度，在境外选 Google。", aliases=["服务", "数据源"]),
+            _field("country_code", "地名所在国家或地区的两位代码，帮助选择地名解析服务。", example="JP"),
         ],
         required_any=[["area", "coordinates"]],
     )

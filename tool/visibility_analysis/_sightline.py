@@ -15,6 +15,7 @@ import numpy as np
 from pyproj import Geod, Transformer
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.runtime.file_io import retry_file_busy
 from tool.runtime.result_store import resolve_result
 
 _OP = "sightline"
@@ -698,7 +699,7 @@ def _load_geotiff(path: Path, *, kind: str) -> GridTerrainSampler:
     except ImportError as exc:
         raise EngineUnavailableError("读取 GeoTIFF 需要 rasterio", "engine_unavailable") from exc
     try:
-        with rasterio.open(path) as src:
+        with retry_file_busy(rasterio.open, path) as src:
             values = np.asarray(src.read(1), dtype=float)
             affine: Affine = src.transform
             nodata = src.nodata

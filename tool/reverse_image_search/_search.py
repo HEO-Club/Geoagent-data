@@ -1,7 +1,10 @@
-"""reverse_image_search 共享执行器：本地裁剪后只提交 SerpAPI Google Lens。"""
+"""reverse_image_search 共享执行器：在本地裁剪并提交给部署配置的搜索服务。"""
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import http.client
 import json
 import os
 import urllib.error
@@ -14,6 +17,10 @@ from typing import Any, Protocol, runtime_checkable
 from PIL import Image
 
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._http_safety import UnsafeHttpUrlError, normalize_http_url
+from tool._network_errors import classify_network_error
+from tool._serpapi_budget import BudgetError, quota_exhausted, run_search
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.image_edit._transform import (
     RegionError,
@@ -22,23 +29,36 @@ from tool.image_edit._transform import (
     _try_json,
 )
 from tool.runtime.image_store import ImageResolveError, put_image, resolve_image_ref
+from tool.runtime.file_io import retry_file_busy
 
 _DEFAULT_TOP_K = 10
 _TOP_K_MIN = 1
 _TOP_K_MAX = 100
 _JPEG_QUALITY = 95
 _ENGINE_SERPAPI = "serpapi"
+_ENGINE_BAIDU = "baidu_qianfan"
 _DEFAULT_ENGINE = _ENGINE_SERPAPI
 _ENGINE_ALIASES = {
     "serpapi": _ENGINE_SERPAPI,
     "serpai": _ENGINE_SERPAPI,
     "google_lens": _ENGINE_SERPAPI,
     "lens": _ENGINE_SERPAPI,
+    _ENGINE_BAIDU: _ENGINE_BAIDU,
 }
 _DEFAULT_SERPAPI_SEARCH_ENDPOINT = "https://serpapi.com/search.json"
 _DEFAULT_SERPAPI_IMAGE_ENDPOINT = "https://serpapi.com/image"
+_BAIDU_IMAGE_ENDPOINT = "https://qianfan.baidubce.com/v2/tools/image_similar_info"
 _DEFAULT_TIMEOUT_SEC = 30.0
 _SERPAPI_MAX_IMAGE_BYTES = 500 * 1024
+_BAIDU_MAX_IMAGE_BYTES = 3_000_000  # Base64 编码后不超过 4 MB。
+_BAIDU_MAX_RESULTS = 50
+_BAIDU_RECONNECT_DELAY_SEC = 1.0
+_BAIDU_HTTP_ERROR_CODES = {
+    401: "authentication_failed",
+    402: "quota_exhausted",
+    403: "permission_denied",
+    429: "rate_limited",
+}
 _FORBIDDEN_KEYS = frozenset(
     {
         "confirmed_location",
@@ -143,6 +163,56 @@ class SerpapiGoogleLensEngine:
             raise EngineUnavailableError("SerpAPI Google Lens 回执不是 JSON 对象")
         return raw
 
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """百度千帆的请求仅发送到固定端点。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class BaiduQianfanImageSearchEngine:
+    """通过千帆相似图搜索 API 直接提交图片。"""
+
+    name = _ENGINE_BAIDU
+
+    def __init__(self, *, api_key: str, timeout_sec: float) -> None:
+        self._api_key = api_key
+        self._timeout_sec = timeout_sec
+
+    def search(self, image_bytes: bytes, *, top_k: int) -> dict[str, Any]:
+        jpeg = _cap_jpeg_bytes(image_bytes, _BAIDU_MAX_IMAGE_BYTES)
+        body = json.dumps({
+            "image": base64.b64encode(jpeg).decode("ascii"),
+            "count": min(top_k, _BAIDU_MAX_RESULTS),
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            _BAIDU_IMAGE_ENDPOINT, data=body, method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        request.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
+
+        def open_upload(request, *, timeout):
+            return urllib.request.build_opener(_NoRedirect()).open(request, timeout=timeout)
+
+        try:
+            raw = read_with_retry(
+                request, timeout=self._timeout_sec, opener=open_upload, read=lambda response: json.loads(response.read()),
+                delay=_BAIDU_RECONNECT_DELAY_SEC, replay_after_send=False,
+            )
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise EngineUnavailableError(
+                f"百度千帆相似图搜索 HTTP {exc.code}", _BAIDU_HTTP_ERROR_CODES.get(exc.code, "engine_unavailable"),
+            ) from None
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise EngineUnavailableError("百度千帆相似图搜索返回无效 JSON") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            code, message = classify_network_error(exc)
+            raise EngineUnavailableError(f"百度千帆相似图搜索：{message}", code) from None
+        return _baidu_to_web_detection(raw)
+
+
 def execute_search(
     *,
     purpose: str,
@@ -186,14 +256,23 @@ def _run_search(
             region=region,
             ctx=ctx,
         )
-        payload = engine.search(_jpeg_bytes(query), top_k=top_k)
+        image_bytes = _jpeg_bytes(query)
+        budget = None
+        if isinstance(engine, SerpapiGoogleLensEngine):
+            payload, budget = run_search(
+                ctx, service="lens", api_key=engine._api_key,
+                request_key=[engine._search_endpoint, engine._image_endpoint, hashlib.sha256(image_bytes).hexdigest()],
+                fetch=lambda: engine.search(image_bytes, top_k=top_k),
+            )
+        else:
+            payload = engine.search(image_bytes, top_k=top_k)
     except ImageResolveError as exc:
         return _fail(str(exc), exc.error_code)
     except RegionError as exc:
         return _fail(str(exc), exc.error_code)
     except SearchInputError as exc:
         return _fail(str(exc), exc.error_code)
-    except EngineUnavailableError as exc:
+    except (EngineUnavailableError, BudgetError) as exc:
         return _fail(str(exc), exc.error_code)
 
     matches, pages, entities, labels = _normalize_payload(
@@ -202,10 +281,12 @@ def _run_search(
         top_k=top_k,
     )
     applied: dict[str, Any] = {
-        "engines": engines,
+        "engines": engines or [engine_name if engine_name in _ENGINE_ALIASES else _DEFAULT_ENGINE],
         "top_k": top_k,
         "engine": engine_name,
     }
+    if budget:
+        applied["serpapi_budget"] = budget
     if ignored_engines:
         applied["ignored"] = {"engines": ignored_engines}
     if region is not None:
@@ -241,7 +322,7 @@ def _load_image(
         raise SearchInputError("缺少必填输入 image", "missing_input")
     source_id, source_path = resolve_image_ref(image_ref, ctx)
     try:
-        with Image.open(source_path) as opened:
+        with retry_file_busy(Image.open, source_path) as opened:
             _check_pixel_count(opened.size, ctx, "max_input_image_pixels")
             source = opened.convert("RGB")
     except OSError as exc:
@@ -275,7 +356,7 @@ def _query_image(
     return cropped, image_id, path
 
 def _engines_input(inputs: dict[str, Any]) -> Any:
-    """目录已不再提供引擎选项；旧调用若仍写入 engines，从 extensions 读出并拒绝非 SerpAPI。"""
+    """从旧调用的 extensions 中读取历史 engines 参数。"""
 
     if "engines" in inputs:
         return inputs.get("engines")
@@ -288,14 +369,14 @@ def _engines_input(inputs: dict[str, Any]) -> Any:
 def _parse_engines(raw: Any) -> tuple[list[str], list[str]]:
     values = _parse_string_list(raw, field="engines", error_code="invalid_engines")
     if not values:
-        return [_DEFAULT_ENGINE], []
+        return [], []
     mapped: list[str] = []
     seen: set[str] = set()
     for item in values:
         key = _ENGINE_ALIASES.get(item.strip().lower())
         if key is None:
             raise SearchInputError(
-                f"反向搜图只使用 SerpAPI，不支持的 engines: {values}",
+                f"反向搜图不支持该 engines 值: {item}",
                 "unsupported_engine",
             )
         if key not in seen:
@@ -353,7 +434,7 @@ def _resolve_engine(
         )
     last_error: EngineUnavailableError | None = None
     extras_for_build = extras if isinstance(extras, dict) else {}
-    names = requested or [_DEFAULT_ENGINE]
+    names = requested or [_env_value("REVERSE_IMAGE_SEARCH_PROVIDER", _DEFAULT_ENGINE).lower()]
     for name in names:
         try:
             engine = _build_engine(name, extras=extras_for_build)
@@ -367,8 +448,15 @@ def _build_engine(
     name: str,
     extras: dict[str, Any] | None = None,
 ) -> ReverseImageSearchEngine:
-    timeout_sec = _env_timeout()
-    extras = extras or {}
+    del extras
+    if name == _ENGINE_BAIDU:
+        api_key = _env_value("BAIDU_IMAGE_SEARCH_API_KEY", "")
+        if not api_key:
+            raise EngineUnavailableError("未配置 BAIDU_IMAGE_SEARCH_API_KEY")
+        return BaiduQianfanImageSearchEngine(
+            api_key=api_key,
+            timeout_sec=_env_timeout("BAIDU_IMAGE_SEARCH_TIMEOUT_SEC"),
+        )
     if name == _ENGINE_SERPAPI:
         api_key = _serpapi_api_key()
         if not api_key:
@@ -385,9 +473,9 @@ def _build_engine(
                 _DEFAULT_SERPAPI_IMAGE_ENDPOINT,
                 allowed_hosts={"serpapi.com"},
             ),
-            timeout_sec=timeout_sec,
+            timeout_sec=_env_timeout("SERPAPI_TIMEOUT_SEC"),
         )
-    raise EngineUnavailableError("反向搜图只使用 SerpAPI")
+    raise EngineUnavailableError("REVERSE_IMAGE_SEARCH_PROVIDER 必须为 serpapi 或 baidu_qianfan")
 
 def _allow_real_tool_api() -> bool:
     raw = os.environ.get("ALLOW_REAL_TOOL_API", "false").strip().lower()
@@ -429,18 +517,12 @@ def _env_value(name: str, default: str) -> str:
     raw = os.environ.get(name, "").strip()
     return raw or default
 
-def _env_timeout() -> float:
-    for name in ("SERPAPI_TIMEOUT_SEC",):
-        raw = os.environ.get(name, "").strip()
-        if not raw:
-            continue
-        try:
-            value = float(raw)
-        except ValueError:
-            continue
-        if value > 0:
-            return value
-    return _DEFAULT_TIMEOUT_SEC
+def _env_timeout(name: str) -> float:
+    try:
+        value = float(_env_value(name, str(_DEFAULT_TIMEOUT_SEC)))
+    except ValueError:
+        return _DEFAULT_TIMEOUT_SEC
+    return value if 0 < value < float("inf") else _DEFAULT_TIMEOUT_SEC
 
 class _MultipartPayload:
     """multipart/form-data 请求体。"""
@@ -492,20 +574,28 @@ def _http_json(
     for key, value in (headers or {}).items():
         request.add_header(key, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-            raw = json.loads(response.read().decode("utf-8"))
+        raw = read_with_retry(
+            request, timeout=timeout_sec, read=lambda response: json.loads(response.read().decode("utf-8")),
+            replay_after_send=False,
+        )
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-        raise EngineUnavailableError(
-            f"{error_prefix} HTTP {exc.code}: {detail[:200]}",
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise EngineUnavailableError(
-            f"{error_prefix} 网络失败: {exc.reason}",
-        ) from exc
-    except (json.JSONDecodeError, TimeoutError, OSError) as exc:
-        raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
+        try:
+            detail = exc.read(4096).decode("utf-8", errors="replace") if exc.fp else ""
+        except (OSError, http.client.IncompleteRead):
+            detail = ""
+        finally:
+            exc.close()
+        if quota_exhausted(detail):
+            raise EngineUnavailableError("SerpAPI 账户搜索额度已耗尽", "quota_exhausted") from exc
+        raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        code, reason = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}：{reason}", code) from exc
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON") from exc
     if isinstance(raw, dict) and raw.get("error"):
+        if quota_exhausted(raw["error"]):
+            raise EngineUnavailableError("SerpAPI 账户搜索额度已耗尽", "quota_exhausted")
         raise EngineUnavailableError(f"{error_prefix} 失败: {raw['error']}")
     return raw
 
@@ -525,14 +615,63 @@ def _cap_jpeg_bytes(image_bytes: bytes, max_bytes: int) -> bytes:
             buffer = BytesIO()
             rgb.save(buffer, format="JPEG", quality=quality)
             payload = buffer.getvalue()
-            if len(payload) <= max_bytes or (width <= 32 and quality <= 40):
+            if len(payload) <= max_bytes or (width == height == 1 and quality <= 40):
                 return payload
             if quality > 40:
                 quality -= 10
                 continue
-            width = max(32, width // 2)
-            height = max(32, height // 2)
+            width = max(1, width // 2)
+            height = max(1, height // 2)
             rgb = rgb.resize((width, height), Image.Resampling.LANCZOS)
+
+
+def _baidu_result_url(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    try:
+        return normalize_http_url(value)
+    except UnsafeHttpUrlError:
+        return ""
+
+
+def _baidu_to_web_detection(raw: Any) -> dict[str, Any]:
+    """映射千帆原图及来源页面，保留相同图与相似图的区别。"""
+    if not isinstance(raw, dict):
+        raise EngineUnavailableError("百度千帆相似图搜索回执不是 JSON 对象")
+    result = raw.get("result")
+    if raw.get("code") not in (None, 0, "0") or not isinstance(result, dict):
+        raise EngineUnavailableError("百度千帆相似图搜索调用失败")
+    if result.get("err_code") not in (None, 0, "0"):
+        raise EngineUnavailableError("百度千帆相似图搜索返回业务错误")
+    if result.get("intervened") in (True, "1"):
+        raise EngineUnavailableError("百度千帆相似图搜索拦截了该图片", "content_filtered")
+    data = result.get("res_data")
+    items = data.get("res_items") if isinstance(data, dict) else None
+    if (data is not None and not isinstance(data, dict)) or (items is not None and not isinstance(items, list)):
+        raise EngineUnavailableError("百度千帆相似图搜索结果格式无效")
+
+    full: list[dict[str, Any]] = []
+    similar: list[dict[str, Any]] = []
+    pages: list[dict[str, Any]] = []
+    seen_pages: set[str] = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        image_url = _baidu_result_url(item.get("objurl"))
+        page_url = _baidu_result_url(item.get("fromurl"))
+        exact = item.get("item_cate") == "CATE_SAME"
+        if image_url:
+            (full if exact else similar).append({"url": image_url})
+        _append_matching_page(
+            pages, seen_pages, {"link": page_url, "title": item.get("title")}, image_url,
+            match="full" if exact else "partial",
+        )
+    return {
+        "fullMatchingImages": full,
+        "visuallySimilarImages": similar,
+        "pagesWithMatchingImages": pages,
+    }
+
 
 def _lens_to_web_detection(raw: dict[str, Any]) -> dict[str, Any]:
     """把 Google Lens JSON 收成现有 Web Detection 形状，供统一归一。"""
@@ -548,7 +687,7 @@ def _lens_to_web_detection(raw: dict[str, Any]) -> dict[str, Any]:
         image_url = _clean_url(item.get("image") or item.get("thumbnail"))
         if image_url:
             full.append({"url": image_url})
-        _append_lens_page(pages, seen_pages, item, image_url, match="full")
+        _append_matching_page(pages, seen_pages, item, image_url, match="full")
 
     for item in _as_list(raw.get("visual_matches")):
         if not isinstance(item, dict):
@@ -556,11 +695,11 @@ def _lens_to_web_detection(raw: dict[str, Any]) -> dict[str, Any]:
         image_url = _clean_url(item.get("image") or item.get("thumbnail"))
         if image_url:
             similar.append({"url": image_url})
-        _append_lens_page(pages, seen_pages, item, image_url, match="partial")
+        _append_matching_page(pages, seen_pages, item, image_url, match="partial")
 
     for item in _as_list(raw.get("image_sources")):
         if isinstance(item, dict):
-            _append_lens_page(pages, seen_pages, item, "", match="partial")
+            _append_matching_page(pages, seen_pages, item, "", match="partial")
 
     labels: list[dict[str, Any]] = []
     entities: list[dict[str, Any]] = []
@@ -590,7 +729,7 @@ def _lens_to_web_detection(raw: dict[str, Any]) -> dict[str, Any]:
         "bestGuessLabels": labels,
     }
 
-def _append_lens_page(
+def _append_matching_page(
     pages: list[dict[str, Any]],
     seen: set[str],
     item: dict[str, Any],

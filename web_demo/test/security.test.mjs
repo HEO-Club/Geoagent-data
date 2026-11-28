@@ -133,12 +133,12 @@ test('normalizeResult projects the result schema, clamps text/arrays, and does n
   const before = structuredClone(raw);
   assert.deepEqual(normalizeResult(raw), {
     location: 'L'.repeat(1000), summary: 'S'.repeat(12000), coordinates: { lat: 0, lon: 0 },
-    confidence: 'unknown', evidence: Array.from({ length: 20 }, (_, i) => `e${i}`),
+    administrativeArea:null, confidence: 'unknown', evidence: Array.from({ length: 20 }, (_, i) => `e${i}`),
     limitations: Array.from({ length: 20 }, (_, i) => `l${i}`), positioning: DEFAULT_POSITIONING, approximatePosition: null,
   });
   assert.deepEqual(raw, before);
   assert.deepEqual(normalizeResult({ location: 'Uncertain', summary: '' }), {
-    location: 'Uncertain', summary: '', coordinates: null, confidence: 'unknown', evidence: [], limitations: [], positioning: DEFAULT_POSITIONING, approximatePosition: null,
+    location: 'Uncertain', summary: '', coordinates: null, administrativeArea:null, confidence: 'unknown', evidence: [], limitations: [], positioning: DEFAULT_POSITIONING, approximatePosition: null,
   });
 });
 

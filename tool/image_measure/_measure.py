@@ -17,6 +17,7 @@ from tool.image_edit._transform import (
     _try_json,
 )
 from tool.runtime.image_store import ImageResolveError, resolve_image_ref
+from tool.runtime.file_io import retry_file_busy
 
 _MEASUREMENTS = frozenset({"distance", "angle", "ratio", "area", "color"})
 _AXES = frozenset({"horizontal", "vertical", "diagonal"})
@@ -98,7 +99,7 @@ def execute_measure(
         return _fail(str(exc), exc.error_code)
 
     try:
-        with Image.open(source_path) as opened:
+        with retry_file_busy(Image.open, source_path) as opened:
             width, height = opened.size
             _check_pixel_count((width, height), ctx, "max_input_image_pixels")
             rgb = opened.convert("RGB") if measurement == "color" else None

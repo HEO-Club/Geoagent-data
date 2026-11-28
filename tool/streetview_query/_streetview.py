@@ -6,20 +6,25 @@ import json
 import math
 import os
 import re
+import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import HTTPException, IncompleteRead
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 from PIL import Image
 
-from tool._crs import in_china
+from tool._call_control import current_call
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._network_errors import classify_network_error
+from tool._region import is_mainland_china
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.image_store import put_image
 
@@ -43,6 +48,10 @@ _DEFAULT_SEARCH_RADIUS_M = 50
 _SEARCH_RADIUS_MIN = 1
 _SEARCH_RADIUS_MAX = 5000
 _RADIUS_API_MAX_M = 50
+_GOOGLE_COVERAGE_FALLBACK_MAX_M = 150
+_LOOKUP_TRANSIENT_CODES = frozenset({
+    "dns_resolution_failed", "network_error", "remote_disconnected", "timeout", "tls_eof",
+})
 _DEFAULT_IMAGE_LIMIT = 50
 _SEARCH_RESULT_MAX = 20
 _LIMIT_MIN = 1
@@ -135,8 +144,8 @@ _ASSUMPTIONS = [
     "指定年代没有覆盖时返回无覆盖，不会用当前街景证明过去",
     "默认国内走百度全景网页接口，国外走 Google 街景网页接口；Mapillary 仅在显式指定时使用",
     "无法唯一判定时，坐标串按 lon,lat 解析",
-    "open 遇到纯地名时内部先 geocode，没有坐标再按名称查 POI，不要求模型拆成两步",
-    "open 只查当前点最近一张全景，不扫区域网格",
+    "open 按地名查找时，显式 Google 或海外国家代码优先使用 Google Places，其他地名优先使用 geocode",
+    "open 默认查询最近全景，覆盖瓦片回退时返回实际查得的最近视点",
     "接口报错或回执无法解析不是无覆盖",
     "available_dates 仅来自当前点已返回的拍摄，不是全局完整编年史",
     "街景截图只供本次查看，用后删除本地文件",
@@ -152,9 +161,11 @@ class StreetviewInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实街景服务未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(self, message: str, error_code: str = "engine_unavailable", *,
+                 diagnostics: dict[str, Any] | None = None) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics or {}
 
 @dataclass(frozen=True)
 class GeoPoint:
@@ -202,12 +213,21 @@ class TimeSpec:
 
 @dataclass(frozen=True)
 class ImageSearchRequest:
-    """组装后的 Mapillary 影像检索。"""
+    """街景查询范围和最近点检索参数。"""
 
     bbox: BBox
     start_captured_at: str | None = None
     end_captured_at: str | None = None
     limit: int = _DEFAULT_IMAGE_LIMIT
+    center: GeoPoint | None = None
+    radius_m: int | None = None
+
+    @property
+    def search_center(self) -> GeoPoint:
+        return self.center or GeoPoint(
+            lat=(self.bbox.south + self.bbox.north) / 2.0,
+            lon=(self.bbox.west + self.bbox.east) / 2.0,
+        )
 
 @dataclass(frozen=True)
 class ImageRecord:
@@ -243,6 +263,7 @@ class StreetviewSession:
     neighbors: list[ImageRecord] = field(default_factory=list)
     history: list[ImageRecord] = field(default_factory=list)
     renders_perspective: bool = False
+    needs_metadata: bool = False
 
 @runtime_checkable
 class StreetviewProvider(Protocol):
@@ -299,7 +320,7 @@ class MapillaryStreetviewProvider:
         payload = self._get_json("/images", params, error_prefix="Mapillary 影像检索")
         data = payload.get("data")
         if not isinstance(data, list):
-            return []
+            raise EngineUnavailableError("Mapillary 影像检索回执缺少影像列表", "provider_error")
         return [item for item in data if isinstance(item, dict)]
 
     def get_image(self, image_id: str) -> dict[str, Any]:
@@ -368,20 +389,28 @@ def execute_open(
 ) -> Observation:
     """打开指定地点或坐标的街景会话。"""
 
+    diagnostics: dict[str, Any] = {}
     try:
-        inputs = declared_inputs(inputs, "area", "coordinates", "provider")
+        inputs = declared_inputs(inputs, "area", "coordinates", "provider", "country_code")
         requested = inputs.get("provider")
         _reject_unsupported_provider(requested)
+        country = inputs.get("country_code")
+        if country is not None:
+            if not isinstance(country, str) or not re.fullmatch(r"[a-zA-Z]{2}", country.strip()):
+                raise StreetviewInputError("country_code 应为两位国家或地区代码", "invalid_country_code")
+            inputs["country_code"] = country.strip().upper()
         location = _resolve_search_location(
             inputs,
             ctx,
             require_geometry=True,
             geocode_place_names=True,
             purpose=purpose,
+            diagnostics=diagnostics,
         )
+        diagnostics["stage"] = "panorama_lookup"
         provider = _resolve_provider(ctx, requested=requested, location=location)
-        records = _search_records(provider, location.bbox, location.center)
-        chosen = _closest_within_radius(records, location.center, location.radius_m)
+        diagnostics["provider"] = _provider_name(provider)
+        chosen = _open_viewpoint(provider, location, diagnostics)
         session = _new_session(
             ctx,
             provider_name=_provider_name(provider),
@@ -390,11 +419,13 @@ def execute_open(
             renders_perspective=_provider_renders_perspective(provider),
         )
         _apply_record(session, chosen)
+        session.needs_metadata = diagnostics["stage"] == "coverage_lookup"
         _store_session(ctx, session)
         return _ok(
             _OP_OPEN,
             session,
             coverage=chosen is not None,
+            diagnostics=diagnostics,
             applied=_applied(
                 provider,
                 location=location,
@@ -406,9 +437,9 @@ def execute_open(
             ctx=ctx,
         )
     except StreetviewInputError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, {**diagnostics, **exc.diagnostics})
 
 def execute_navigate(
     *,
@@ -418,7 +449,7 @@ def execute_navigate(
 ) -> Observation:
     """沿道路或方向移动街景视点。"""
 
-    del purpose
+    diagnostics: dict[str, Any] = {"stage": "navigation"}
     try:
         inputs = declared_inputs(inputs, "session", "area", "direction", "distance_m")
         direction_raw = inputs.get("direction")
@@ -426,21 +457,25 @@ def execute_navigate(
             raise StreetviewInputError("缺少必填输入 direction", "missing_input")
         bearing, step_sign = _parse_direction(direction_raw)
         distance_m = _parse_distance_m(inputs.get("distance_m"))
-        session, location = _resolve_session_or_location(inputs, ctx)
+        session, location = _resolve_session_or_location(inputs, ctx, purpose, diagnostics)
         provider = _resolve_provider(
             ctx,
             location=location,
             session=session,
         )
         session.provider = _provider_name(provider)
+        diagnostics.update(provider=session.provider, stage="navigation")
         session.renders_perspective = session.renders_perspective or _provider_renders_perspective(provider)
+        _resolve_coverage_metadata(provider, session, diagnostics)
         if session.image_id is None:
-            records = _search_records(provider, location.bbox, location.center)
+            diagnostics["stage"] = "panorama_lookup"
+            records = _search_records(provider, location)
             chosen = _closest_within_radius(records, location.center, location.radius_m)
             _apply_record(session, chosen)
+            diagnostics["stage"] = "navigation"
         moved = False
         if session.image_id is not None:
-            if session.neighbors:
+            if session.neighbors or session.provider in {_PROVIDER_GOOGLE, _PROVIDER_BAIDU}:
                 target = _step_along_neighbors(
                     session,
                     bearing=bearing,
@@ -456,7 +491,8 @@ def execute_navigate(
                     distance_m=distance_m,
                 )
             if target is not None and target.image_id != session.image_id:
-                _apply_record(session, target, keep_neighbors=True)
+                # Adjacency and history belong to the panorama that supplied them.
+                _apply_record(session, target)
                 moved = True
         _store_session(ctx, session)
         extra: dict[str, Any] = {"direction": _stringify(direction_raw)}
@@ -471,13 +507,14 @@ def execute_navigate(
             session,
             coverage=session.coverage,
             moved=moved,
+            diagnostics=diagnostics,
             applied=_applied(provider, location=location, extra=extra),
             ctx=ctx,
         )
     except StreetviewInputError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, {**diagnostics, **exc.diagnostics})
 
 def execute_change_time(
     *,
@@ -487,40 +524,54 @@ def execute_change_time(
 ) -> Observation:
     """切换街景年份：只从实际 captured_at 中选择。"""
 
-    del purpose
+    diagnostics: dict[str, Any] = {"stage": "time_selection"}
     try:
         inputs = declared_inputs(inputs, "session", "area", "time_range")
         if inputs.get("time_range") is None or inputs.get("time_range") == "":
             raise StreetviewInputError("缺少必填输入 time_range", "missing_input")
         spec = _parse_time_spec(inputs.get("time_range"))
-        session, location = _resolve_session_or_location(inputs, ctx)
+        session, location = _resolve_session_or_location(inputs, ctx, purpose, diagnostics)
         provider = _resolve_provider(ctx, location=location, session=session)
         session.provider = _provider_name(provider)
+        diagnostics.update(provider=session.provider, stage="time_selection")
         session.renders_perspective = session.renders_perspective or _provider_renders_perspective(provider)
+        _resolve_coverage_metadata(provider, session, diagnostics)
+        if session.renders_perspective and not session.image_id and not session.history:
+            diagnostics["stage"] = "panorama_lookup"
+            nearby = _search_records(provider, location)
+            _apply_record(session, _closest_within_radius(nearby, location.center, location.radius_m))
         if session.history or session.renders_perspective:
             records = _session_time_records(session)
         else:
-            records = _search_records(provider, location.bbox, location.center)
+            diagnostics["stage"] = "panorama_lookup"
+            records = _search_records(provider, location)
+        diagnostics["stage"] = "time_selection"
         available_dates = _available_dates(records)
         chosen = _select_by_time(records, spec, location.center)
         if chosen is None:
             _clear_image_evidence(session)
         else:
-            _apply_record(session, chosen, keep_neighbors=True)
+            _apply_record(session, chosen)
+        if session.renders_perspective:
+            # Keep the full set of editions at this point, including the original
+            # panorama after a switch or a date miss. A miss still clears capture.
+            session.history = [row for row in records if row.image_id != session.image_id]
         _store_session(ctx, session)
         extra: dict[str, Any] = {"time_range": spec.applied}
         return _ok(
             _OP_CHANGE_TIME,
             session,
             coverage=chosen is not None,
+            spatial_coverage=bool(records),
+            diagnostics=diagnostics,
             available_dates=available_dates,
             applied=_applied(provider, location=location, extra=extra),
             ctx=ctx,
         )
     except StreetviewInputError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, {**diagnostics, **exc.diagnostics})
 
 def execute_capture(
     *,
@@ -531,15 +582,18 @@ def execute_capture(
     """从街景会话获取指定视角画面。"""
 
     del purpose
+    diagnostics: dict[str, Any] = {"stage": "capture"}
     try:
         inputs = declared_inputs(inputs, "session", "heading", "pitch", "fov")
         session = _load_session(inputs, ctx, required=True)
+        diagnostics["provider"] = session.provider
         if not session.coverage or not session.image_id:
-            raise StreetviewInputError("当前会话没有可用街景覆盖，无法截图", "no_coverage")
+            raise StreetviewInputError("当前会话没有可截图的影像。请选择有坐标依据的附近视点重新 open，或选取有影像的日期，再用 coverage=true 的会话截图。", "no_coverage")
         heading = _parse_angle(inputs.get("heading"), "heading", 0.0, 360.0)
         pitch = _parse_angle(inputs.get("pitch"), "pitch", -90.0, 90.0)
         fov = _parse_angle(inputs.get("fov"), "fov", 1.0, 180.0)
         provider = _resolve_provider(ctx, session=session)
+        diagnostics["provider"] = _provider_name(provider)
         applied_heading = heading
         applied_pitch = 0.0 if pitch is None else pitch
         applied_fov = _DEFAULT_FOV if fov is None else fov
@@ -571,8 +625,11 @@ def execute_capture(
             )
         if not image_bytes:
             raise EngineUnavailableError("街景缩略图为空")
-        pil = Image.open(BytesIO(image_bytes))
-        pil.load()
+        try:
+            pil = Image.open(BytesIO(image_bytes))
+            pil.load()
+        except OSError as exc:
+            raise EngineUnavailableError("街景截图无法解码", "invalid_image") from exc
         if pano and not perspective:
             if applied_heading is None:
                 applied_heading = session.compass_angle if session.compass_angle is not None else 0.0
@@ -598,37 +655,41 @@ def execute_capture(
         if applied_fov is not None:
             extra["fov"] = applied_fov
         image_id, path = put_image(pil, source_id=session.image_id, suffix="jpeg", ctx=ctx)
-        artifacts = {"image_ids": [image_id]}
-        observation = _ok(
-            _OP_CAPTURE,
-            session,
-            coverage=True,
-            image_id=image_id,
-            applied=_applied(provider, extra=extra),
-            artifacts=artifacts,
-            ctx=ctx,
-            pano=pano,
-            perspective=perspective,
-        )
         try:
             # Trusted transport hook, never supplied by Tool inputs. Encode while
             # pixels exist, then delete even if delivery preparation fails.
             consumer = ctx.extras.get('_streetview_image_consumer') if ctx is not None else None
             if callable(consumer):
                 consumer(image_id)
+        except (OSError, ValueError) as exc:
+            raise EngineUnavailableError(
+                "街景截图未能交付图像", "image_delivery_failed", diagnostics={"stage": "image_delivery"}
+            ) from exc
         finally:
             _discard_captured_image(ctx, image_id, path)
-        return observation
+        return _ok(
+            _OP_CAPTURE,
+            session,
+            coverage=True,
+            image_id=image_id,
+            applied=_applied(provider, extra=extra),
+            artifacts={"image_ids": [image_id]},
+            ctx=ctx,
+            pano=pano,
+            perspective=perspective,
+            diagnostics=diagnostics,
+        )
     except StreetviewInputError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, diagnostics)
     except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+        return _fail(str(exc), exc.error_code, {**diagnostics, **exc.diagnostics})
 
 def _ok(
     operation: str,
     session: StreetviewSession,
     *,
     coverage: bool,
+    spatial_coverage: bool | None = None,
     applied: dict[str, Any],
     ctx: RuntimeContext | None,
     moved: bool | None = None,
@@ -637,6 +698,7 @@ def _ok(
     artifacts: dict[str, Any] | None = None,
     pano: bool | None = None,
     perspective: bool | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> Observation:
     result: dict[str, Any] = {
         "operation": operation,
@@ -648,6 +710,14 @@ def _ok(
     }
     if moved is not None:
         result["moved"] = moved
+    if spatial_coverage is not None:
+        result["spatial_coverage"] = spatial_coverage
+    if not coverage:
+        result["next_action"] = (
+            "跳过当前视图的 capture。从 available_dates 选择有影像的日期并调用 change_time。"
+            if spatial_coverage and available_dates
+            else "跳过当前视图的 capture。若有附近公共道路的坐标依据，用新视点 open；否则记录街景证据缺口。"
+        )
     if available_dates is not None:
         result["available_dates"] = available_dates
     if image_id is not None:
@@ -659,6 +729,7 @@ def _ok(
         result=_strip_forbidden(result),
         artifacts=artifacts or {},
         session=session.session_id,
+        diagnostics=diagnostics,
     )
 
 def _assumptions(*, pano: bool | None, perspective: bool | None = None) -> list[str]:
@@ -706,12 +777,15 @@ def _viewpoint(session: StreetviewSession) -> dict[str, Any]:
 
 def _search_records(
     provider: StreetviewProvider,
-    bbox: BBox,
-    center: GeoPoint,
+    location: _SearchLocation,
 ) -> list[ImageRecord]:
-    del center
     payload = provider.search_images(
-        ImageSearchRequest(bbox=bbox, limit=_image_limit())
+        ImageSearchRequest(
+            bbox=location.bbox,
+            center=location.center,
+            radius_m=location.radius_m,
+            limit=_image_limit(),
+        )
     )
     records: list[ImageRecord] = []
     for item in payload:
@@ -719,6 +793,71 @@ def _search_records(
         if record is not None:
             records.append(record)
     return records
+
+
+def _open_viewpoint(
+    provider: StreetviewProvider, location: _SearchLocation, diagnostics: dict[str, Any],
+) -> ImageRecord | None:
+    center, radius = location.center, location.radius_m
+    try:
+        return _closest_within_radius(_search_records(provider, location), center, radius)
+    except EngineUnavailableError as error:
+        fallback = getattr(provider, "search_coverage", None)
+        transient = error.error_code in _LOOKUP_TRANSIENT_CODES or error.diagnostics.get("http_status") in {502, 503, 504}
+        control = current_call.get()
+        if (
+            _provider_name(provider) != _PROVIDER_GOOGLE or not callable(fallback)
+            or not getattr(provider, "supports_coverage_fallback", False)
+            or not transient or radius > _GOOGLE_COVERAGE_FALLBACK_MAX_M
+            or (control is not None and control.stop_reason())
+        ):
+            raise
+
+        attempts = [{**error.diagnostics, "stage": "panorama_lookup", "error_code": error.error_code}]
+        diagnostics["attempts"] = attempts
+        try:
+            coverage = fallback(center.lat, center.lon, radius)
+        except EngineUnavailableError as fallback_error:
+            attempts.append({**fallback_error.diagnostics, "stage": "coverage_lookup",
+                             "error_code": fallback_error.error_code})
+            if fallback_error.error_code == "cancelled":
+                raise
+        else:
+            attempts.extend({**problem.diagnostics, "stage": "coverage_lookup", "error_code": problem.error_code}
+                            for problem in coverage.failures)
+            if control is not None and (stopped := control.stop_reason()):
+                raise EngineUnavailableError(*stopped) from error
+            cancelled = next((problem for problem in coverage.failures if problem.error_code == "cancelled"), None)
+            if cancelled is not None:
+                raise cancelled from error
+            records = [record for row in coverage.records if (record := _normalize_image(row)) is not None]
+            chosen = _closest_within_radius(records, center, radius)
+            if chosen is not None:
+                diagnostics["stage"] = "coverage_lookup"
+                return chosen
+            if not coverage.failures:
+                attempts.append({"stage": "coverage_lookup", "error_code": "no_candidate"})
+        # A failed or empty secondary query does not establish that the normal source had no coverage.
+        raise
+
+
+def _resolve_coverage_metadata(
+    provider: StreetviewProvider, session: StreetviewSession, diagnostics: dict[str, Any],
+) -> None:
+    # A tile-only or restored view has no in-memory history and road links.
+    resolve = getattr(provider, "resolve_opened_panorama", None)
+    if (
+        not session.needs_metadata or not callable(resolve) or not session.image_id
+        or session.lat is None or session.lon is None
+    ):
+        return
+    previous_stage = diagnostics["stage"]
+    diagnostics["stage"] = "panorama_lookup"
+    record = _normalize_image(resolve(session.image_id, session.lat, session.lon))
+    if record is None or record.image_id != session.image_id:
+        raise EngineUnavailableError("Google 街景无法确认当前视点的日期或道路连接", "panorama_metadata_unavailable")
+    _apply_record(session, record)
+    diagnostics["stage"] = previous_stage
 
 def _closest_record(records: list[ImageRecord], center: GeoPoint) -> ImageRecord | None:
     best: ImageRecord | None = None
@@ -766,7 +905,6 @@ def _session_time_records(session: StreetviewSession) -> list[ImageRecord]:
                 is_pano=session.is_pano,
                 thumb_url=session.thumb_url,
                 neighbors=tuple(session.neighbors),
-                history=tuple(session.history),
             )
         )
     records.extend(session.history)
@@ -1101,8 +1239,6 @@ def _record_point(record: ImageRecord) -> GeoPoint | None:
 def _apply_record(
     session: StreetviewSession,
     record: ImageRecord | None,
-    *,
-    keep_neighbors: bool = False,
 ) -> None:
     if record is None:
         _clear_image_evidence(session)
@@ -1118,14 +1254,9 @@ def _apply_record(
     session.is_pano = record.is_pano
     session.thumb_url = record.thumb_url
     session.coverage = True
-    if record.neighbors:
-        session.neighbors = list(record.neighbors)
-    elif not keep_neighbors:
-        session.neighbors = []
-    if record.history:
-        session.history = list(record.history)
-    elif not keep_neighbors:
-        session.history = []
+    session.needs_metadata = False
+    session.neighbors = list(record.neighbors)
+    session.history = list(record.history)
 
 def _clear_image_evidence(session: StreetviewSession) -> None:
     session.image_id = None
@@ -1135,6 +1266,7 @@ def _clear_image_evidence(session: StreetviewSession) -> None:
     session.is_pano = False
     session.thumb_url = None
     session.coverage = False
+    session.needs_metadata = False
     session.neighbors = []
     session.history = []
 
@@ -1174,18 +1306,20 @@ def restore_runtime_context(result: dict[str, Any], ctx: RuntimeContext) -> None
     viewpoint = result.get("viewpoint") if isinstance(result.get("viewpoint"), dict) else {}
     applied = result.get("applied") if isinstance(result.get("applied"), dict) else {}
     provider_name = str(applied.get("provider") or _PROVIDER_AUTO)
+    image_id = _optional_str(viewpoint.get("image_id"))
     session = StreetviewSession(
         session_id=session_id,
         provider=provider_name,
         lat=_as_float(viewpoint.get("lat")),
         lon=_as_float(viewpoint.get("lon")),
-        image_id=_optional_str(viewpoint.get("image_id")),
+        image_id=image_id,
         sequence_id=_optional_str(viewpoint.get("sequence_id")),
         captured_at=_optional_str(viewpoint.get("captured_at")),
         compass_angle=_as_float(viewpoint.get("compass_angle")),
         is_pano=bool(viewpoint.get("is_pano", False)),
         coverage=bool(result.get("coverage", False)),
         renders_perspective=provider_name in {_PROVIDER_BAIDU, _PROVIDER_GOOGLE},
+        needs_metadata=provider_name == _PROVIDER_GOOGLE and image_id is not None,
     )
     _store_session(ctx, session)
     suffix = session_id.rsplit("_", 1)[-1]
@@ -1234,9 +1368,12 @@ class _SearchLocation:
 def _resolve_session_or_location(
     inputs: dict[str, Any],
     ctx: RuntimeContext | None,
+    purpose: str,
+    diagnostics: dict[str, Any],
 ) -> tuple[StreetviewSession, _SearchLocation]:
-    session_token = _resolve_session_id(inputs.get("session"), ctx)
     has_area = _has_location_input(inputs)
+    raw_session = inputs.get("session")
+    session_token = None if has_area and raw_session in (None, "") else _resolve_session_id(raw_session, ctx)
     if not session_token and not has_area:
         raise StreetviewInputError("需要 session 或 area", "missing_input")
     session: StreetviewSession | None = None
@@ -1257,7 +1394,9 @@ def _resolve_session_or_location(
             area=ParsedArea(center=center, radius_m=radius, applied={"lat": center.lat, "lon": center.lon}),
         )
         return session, location
-    location = _resolve_search_location(inputs, ctx, require_geometry=True)
+    location = _resolve_search_location(
+        inputs, ctx, require_geometry=True, geocode_place_names=True, purpose=purpose, diagnostics=diagnostics,
+    )
     if session is None:
         session = _new_session(
             ctx,
@@ -1277,9 +1416,14 @@ def _resolve_search_location(
     require_geometry: bool,
     geocode_place_names: bool = False,
     purpose: str = "",
+    diagnostics: dict[str, Any] | None = None,
 ) -> _SearchLocation:
     point = _parse_coordinates(inputs.get("coordinates"))
-    area = _parse_area(_resolve_area(inputs.get("area"), ctx))
+    raw_area = inputs.get("area")
+    if point is not None and raw_area in (None, ""):
+        area = ParsedArea()
+    else:
+        area = _parse_area(_resolve_area(raw_area, ctx))
     center = point or area.center
     bbox = area.bbox
     radius = area.radius_m if area.radius_m is not None else _search_radius()
@@ -1292,10 +1436,15 @@ def _resolve_search_location(
                 lon=(bbox.west + bbox.east) / 2.0,
             )
     if center is None and bbox is None and area.text and geocode_place_names:
+        _load_dotenv()
+        source = inputs.get("provider") or _env_value("STREETVIEW_PROVIDER", _PROVIDER_AUTO)
         center, geocode_applied = _geocode_place_name(
             area.text,
             ctx=ctx,
             purpose=purpose,
+            google_requested=_canonical_provider_name(source) == _PROVIDER_GOOGLE,
+            country_code=inputs.get("country_code"),
+            diagnostics=diagnostics if diagnostics is not None else {},
         )
     if center is not None and bbox is None:
         bbox = _bbox_from_center(center, radius)
@@ -1327,24 +1476,86 @@ def _geocode_place_name(
     *,
     ctx: RuntimeContext | None,
     purpose: str,
+    google_requested: bool,
+    country_code: str | None,
+    diagnostics: dict[str, Any],
 ) -> tuple[GeoPoint, dict[str, Any]]:
-    """把 open 的纯地名交给 geocode；没有点时再按同一名称查 POI。"""
+    google_first = google_requested or (country_code is not None and country_code != "CN")
+    sources = ("poi", "geocode") if google_first else ("geocode", "poi")
+    applied: dict[str, Any] = {}
+    failures: dict[str, EngineUnavailableError] = {}
+    diagnostics["stage"] = "place_resolution"
+    attempts = []
+    for source in sources:
+        fallback_provider = "google" if source == "poi" and google_first else source
+        try:
+            if source == "poi" and google_first:
+                point = _google_place_point(query, country_code)
+                details = {"poi_query": query, "poi_provider": "google"}
+            elif source == "poi":
+                point, details = _poi_place_name(
+                    query, ctx=ctx, purpose=purpose, country_code=country_code,
+                )
+            else:
+                point, details = _geocoder_point(
+                    query, ctx=ctx, purpose=purpose, country_code=country_code, global_lookup=google_first
+                )
+        except EngineUnavailableError as exc:
+            failures[source] = exc
+            attempt = {k: v for k, v in exc.diagnostics.items()
+                       if k in {"provider", "stage", "http_status", "provider_code", "retry_count"}}
+            attempt.setdefault("provider", fallback_provider)
+            attempt.setdefault("stage", "place_resolution")
+            attempts.append({**attempt, "error_code": exc.error_code})
+            diagnostics["attempts"] = attempts
+            continue
+        applied.update(details)
+        if point is not None:
+            if failures:
+                applied["place_lookup_errors"] = {name: exc.error_code for name, exc in failures.items()}
+            return point, applied
+        attempts.append({"provider": details.get(f"{source}_provider", fallback_provider),
+                         "stage": "place_resolution", "error_code": "no_result"})
+        diagnostics["attempts"] = attempts
+    if failures:
+        message = "；".join(str(exc) for exc in failures.values())
+        failed = [attempt for attempt in attempts if attempt["error_code"] != "no_result"]
+        primary = next((attempt for attempt in failed if attempt["error_code"] not in
+                        {"engine_unavailable", "provider_unavailable"}), failed[-1])
+        diagnostics.update({k: v for k, v in primary.items() if k not in {"error_code", "stage"}})
+        raise EngineUnavailableError(message, primary["error_code"])
+    diagnostics["provider"] = attempts[-1]["provider"]
+    raise StreetviewInputError(f"无法解析地名: {query}", "no_result")
 
+
+def _geocoder_point(
+    query: str,
+    *,
+    ctx: RuntimeContext | None,
+    purpose: str,
+    country_code: str | None,
+    global_lookup: bool,
+) -> tuple[GeoPoint | None, dict[str, Any]]:
     from tool.geocode.geocode import execute as execute_geocode
 
     observation = execute_geocode(
         purpose=purpose or "解析街景打开地点",
-        inputs={"query": query, "top_k": 1},
+        inputs={
+            "query": query, "top_k": 1,
+            **({"country_code": country_code} if country_code else {}),
+            **({"provider": "global"} if global_lookup else {}),
+        },
         ctx=ctx,
     )
     applied: dict[str, Any] = {"geocode_query": query}
     if not observation.ok:
         code = observation.error_code or "engine_unavailable"
         message = observation.error or "内部 geocode 失败"
-        if code in {"missing_input", "invalid_input"}:
-            raise StreetviewInputError(message, code)
         if code != "no_result":
-            raise EngineUnavailableError(message, code)
+            raise EngineUnavailableError(f"街景地名解析（geocode）失败: {message}", code,
+                                         diagnostics=observation.diagnostics)
+        if provider := (observation.diagnostics or {}).get("provider"):
+            applied["geocode_provider"] = provider
         point = None
     else:
         result = observation.result if isinstance(observation.result, dict) else {}
@@ -1354,13 +1565,40 @@ def _geocode_place_name(
         if provider:
             applied["geocode_provider"] = provider
         point = _point_from_rows(result.get("candidates") or result.get("results") or [])
-    if point is not None:
-        return point, applied
-    poi_point, poi_applied = _poi_place_name(query, ctx=ctx, purpose=purpose)
-    if poi_point is None:
-        raise StreetviewInputError(f"无法解析地名: {query}", "no_result")
-    applied.update(poi_applied)
-    return poi_point, applied
+    return point, applied
+
+
+def _google_place_point(query: str, country_code: str | None) -> GeoPoint | None:
+    """Resolve a street-view place name through the optional Google text endpoint."""
+    from tool.poi_search._amap import EngineUnavailableError as TransportError, _http_json as places_http_json
+
+    _load_dotenv()
+    config = {"provider": "google", "stage": "configuration", "retry_count": 0}
+    if not _allow_real_api():
+        raise EngineUnavailableError("街景地名解析需要开启真实工具调用", diagnostics=config)
+    key = os.environ.get("GOOGLE_PLACES_API_KEY", "").strip()
+    if not key:
+        raise EngineUnavailableError("街景地名解析未配置 Google Places 密钥", diagnostics=config)
+    body = {"textQuery": query, "pageSize": 1}
+    if country_code:
+        body["regionCode"] = country_code
+    try:
+        payload, _ = places_http_json(
+            "https://places.googleapis.com/v1/places:searchText",
+            headers={"Content-Type": "application/json", "X-Goog-Api-Key": key,
+                     "X-Goog-FieldMask": "places.location"},
+            timeout_sec=30, provider="google", body=body,
+        )
+    except TransportError as exc:
+        raise EngineUnavailableError(str(exc), exc.error_code, diagnostics={
+            **exc.diagnostics, "stage": "place_resolution",
+        }) from exc
+    places = payload.get("places", [])
+    if not isinstance(places, list):
+        raise EngineUnavailableError("Google Places 返回的地点列表格式无效", diagnostics={
+            "provider": "google", "stage": "place_resolution",
+        })
+    return _point_from_rows(places)
 
 
 def _poi_place_name(
@@ -1368,26 +1606,29 @@ def _poi_place_name(
     *,
     ctx: RuntimeContext | None,
     purpose: str,
+    country_code: str | None,
 ) -> tuple[GeoPoint | None, dict[str, Any]]:
-    """地理编码没有点时，按名称取第一个 POI 坐标。"""
+    """按名称查找 POI 并取得第一个有效坐标。"""
 
     from tool.poi_search.poi_search import execute as execute_poi_search
 
+    inputs: dict[str, Any] = {"query": query, "top_k": 1}
+    if country_code:
+        inputs["country_code"] = country_code
     observation = execute_poi_search(
         purpose=purpose or "解析街景打开地点",
-        inputs={"query": query, "top_k": 1},
+        inputs=inputs,
         ctx=ctx,
     )
     if not observation.ok:
         code = observation.error_code or "engine_unavailable"
         message = observation.error or "内部 POI 检索失败"
-        if code in {"missing_input", "invalid_input", "no_result", "needs_acquisition"}:
-            return None, {}
-        raise EngineUnavailableError(message, code)
+        if code == "no_result":
+            return None, {"poi_provider": (observation.diagnostics or {}).get("provider", "poi")}
+        raise EngineUnavailableError(f"街景地名解析（POI）失败: {message}", code,
+                                     diagnostics=observation.diagnostics)
     result = observation.result if isinstance(observation.result, dict) else {}
     point = _point_from_rows(result.get("candidates") or result.get("results") or [])
-    if point is None:
-        return None, {}
     applied: dict[str, Any] = {"poi_query": query}
     provider = result.get("provider")
     if provider is None and isinstance(result.get("applied"), dict):
@@ -1795,10 +2036,6 @@ def _canonical_provider_name(raw: str) -> str:
     return name
 
 
-def _in_baidu_coverage(point: GeoPoint) -> bool:
-    return in_china(point.lon, point.lat)
-
-
 def _provider_renders_perspective(provider: StreetviewProvider) -> bool:
     return bool(getattr(provider, "renders_perspective", False))
 
@@ -1819,23 +2056,28 @@ def _resolve_provider(
             )
         return injected
     _load_dotenv()
-    if not _allow_real_api():
-        raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实街景 API")
     if isinstance(requested, str) and requested.strip():
         name = _canonical_provider_name(requested)
+    elif session is not None and session.provider in {_PROVIDER_BAIDU, _PROVIDER_GOOGLE, _PROVIDER_MAPILLARY}:
+        name = session.provider
     else:
         name = _canonical_provider_name(_env_value("STREETVIEW_PROVIDER", _PROVIDER_AUTO))
     if name == _PROVIDER_AUTO:
         if session is not None and session.provider in {_PROVIDER_BAIDU, _PROVIDER_GOOGLE, _PROVIDER_MAPILLARY}:
             name = session.provider
-        elif location is not None and _in_baidu_coverage(location.center):
+        elif location is not None and is_mainland_china(location.center.lon, location.center.lat):
             name = _PROVIDER_BAIDU
         else:
             name = _PROVIDER_GOOGLE
+    if not _allow_real_api():
+        known = name in {_PROVIDER_BAIDU, _PROVIDER_GOOGLE, _PROVIDER_MAPILLARY}
+        raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实街景 API",
+                                     diagnostics={"stage": "configuration", **({"provider": name} if known else {})})
     if name == _PROVIDER_MAPILLARY:
         token = _mapillary_token()
         if not token:
-            raise EngineUnavailableError("未配置 MAPILLARY_ACCESS_TOKEN 或 MAPILLARY_TOKEN")
+            raise EngineUnavailableError("未配置 MAPILLARY_ACCESS_TOKEN 或 MAPILLARY_TOKEN",
+                                         diagnostics={"provider": name, "stage": "configuration"})
         return MapillaryStreetviewProvider(
             access_token=token,
             endpoint=_env_value("MAPILLARY_ENDPOINT", _DEFAULT_ENDPOINT),
@@ -1855,18 +2097,25 @@ def _resolve_provider(
     if name == _PROVIDER_GOOGLE:
         from tool.streetview_query._google import GoogleStreetviewProvider
 
-        return GoogleStreetviewProvider(
-            meta_endpoint=_env_value(
+        settings = {
+            "meta_endpoint": _env_value(
                 "STREETVIEW_GOOGLE_META_ENDPOINT",
                 "https://maps.googleapis.com/$rpc/google.internal.maps.mapsjs.v1.MapsJsInternalService/SingleImageSearch",
             ),
-            thumb_endpoint=_env_value(
+            "thumb_endpoint": _env_value(
                 "STREETVIEW_GOOGLE_THUMB_ENDPOINT",
                 "https://streetviewpixels-pa.googleapis.com/v1/thumbnail",
             ),
-            timeout_sec=timeout_sec,
-            user_agent=user_agent,
-        )
+            "timeout_sec": timeout_sec,
+            "user_agent": user_agent,
+        }
+        cached = extras.get("_streetview_google_provider")
+        if cached is not None and cached[0] == settings:
+            return cached[1]
+        provider = GoogleStreetviewProvider(**settings)
+        if ctx is not None:
+            extras["_streetview_google_provider"] = (settings, provider)
+        return provider
     raise EngineUnavailableError(f"未知 STREETVIEW_PROVIDER: {name}")
 
 def _mapillary_token() -> str:
@@ -1986,8 +2235,41 @@ def _http_json(
     except json.JSONDecodeError as exc:
         raise EngineUnavailableError(f"{error_prefix} 回执不是 JSON") from exc
     if isinstance(payload, dict) and payload.get("error"):
-        raise EngineUnavailableError(f"{error_prefix} 失败: {payload['error']}")
+        problem = payload["error"]
+        code = problem.get("code") if isinstance(problem, dict) else None
+        raise EngineUnavailableError(
+            f"{error_prefix} 返回服务错误", "provider_error",
+            diagnostics={"provider_code": str(code)} if type(code) is int else None,
+        )
     return payload
+
+_HTTP_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_HTTP_RETRY_DELAY_SEC = 0.2
+_HTTP_IO_TIMEOUT_SEC = 15.0
+
+
+def _read_http_body(response: Any, remaining: Callable[[], float], error_prefix: str) -> bytes:
+    # HTTPResponse.length accounts for chunked transfer encoding and no-body status codes.
+    expected = getattr(response, "length", None)
+    body = bytearray()
+    while True:
+        timeout = min(_HTTP_IO_TIMEOUT_SEC, remaining())
+        if (expected is not None and expected > _HTTP_MAX_RESPONSE_BYTES) or len(body) > _HTTP_MAX_RESPONSE_BYTES:
+            raise EngineUnavailableError(f"{error_prefix} 回执过大", "response_too_large")
+        # urllib has no public per-read timeout setter. Tighten the existing
+        # HTTP(S) socket's timeout as the common request deadline approaches.
+        raw = getattr(getattr(response, "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            sock.settimeout(timeout)
+        chunk = response.read1(min(64 * 1024, _HTTP_MAX_RESPONSE_BYTES + 1 - len(body)))
+        if not chunk:
+            remaining()
+            if expected is not None and len(body) < expected:
+                raise IncompleteRead(b"", expected - len(body))
+            return bytes(body)
+        body.extend(chunk)
+
 
 def _http_bytes(
     url: str,
@@ -2002,24 +2284,62 @@ def _http_bytes(
     request = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
     for key, value in headers.items():
         request.add_header(key, value)
-    # Read-only lookup/download: one bounded retry for transient transport/5xx.
-    # Never retry authentication, quota or permission errors, or bypass TLS.
+    control = current_call.get()
+    deadline = time.monotonic() + min(timeout_sec, 2 * _HTTP_IO_TIMEOUT_SEC)
+    if control and control.deadline is not None:
+        deadline = min(deadline, control.deadline)
+
+    def remaining() -> float:
+        stop = control.stop_reason() if control else None
+        seconds = deadline - time.monotonic()
+        if stop or seconds <= 0:
+            reason, code = stop or ("请求总时间预算已耗尽", "timeout")
+            raise EngineUnavailableError(f"{error_prefix}：{reason}", code, diagnostics={
+                "retry_count": attempt, "transport_stage": stage,
+            })
+        return seconds
+
+    previous_error = None
     for attempt in range(2):
+        stage = "before_response_headers"
         try:
-            with urllib.request.urlopen(request, timeout=min(timeout_sec, 15.0)) as response:
-                return response.read()
+            timeout = min(remaining(), _HTTP_IO_TIMEOUT_SEC)
+            if control and previous_error is not None:
+                control.record_retry(previous_error)
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                stage = "response_body"
+                return _read_http_body(response, remaining, error_prefix)
         except urllib.error.HTTPError as exc:
-            if attempt == 0 and exc.code in {502, 503, 504}:
-                exc.close()
-                continue
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else ''
             exc.close()
-            raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}: {detail[:200]}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if attempt == 1:
-                reason = getattr(exc, 'reason', exc)
-                raise EngineUnavailableError(
-                    f"{error_prefix} 网络失败（已重试一次）: {type(reason).__name__}") from exc
+            if attempt or exc.code not in {502, 503, 504}:
+                code = {401: "authentication_failed", 403: "permission_denied", 429: "rate_limited"}.get(
+                    exc.code, "provider_error")
+                raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}", code,
+                                             diagnostics={"http_status": exc.code, "retry_count": attempt}) from exc
+            previous_error = {"http_status": exc.code, "transport_stage": "response",
+                              "endpoint_host": urllib.parse.urlsplit(url).hostname, "retry_count": attempt}
+        except (HTTPException, OSError) as exc:
+            remaining()
+            code, reason = classify_network_error(exc)
+            cause = getattr(exc, "reason", exc)
+            temporary_dns = isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN
+            if attempt or not (temporary_dns or code in {"timeout", "remote_disconnected", "tls_eof"}):
+                raise EngineUnavailableError(f"{error_prefix}：{reason}", code, diagnostics={
+                    "retry_count": attempt, "transport_stage": stage,
+                }) from exc
+            previous_error = {"error_code": code, "transport_stage": stage,
+                              "endpoint_host": urllib.parse.urlsplit(url).hostname, "retry_count": attempt}
+        except EngineUnavailableError as exc:
+            exc.diagnostics.update(retry_count=attempt, transport_stage=stage)
+            raise
+
+        # Only transient failures of these read-only provider operations reach here.
+        delay = min(_HTTP_RETRY_DELAY_SEC, remaining())
+        if control:
+            control.cancelled.wait(delay)
+        else:
+            time.sleep(delay)
+        remaining()
 
 def _append_query(endpoint: str, query: str) -> str:
     separator = "&" if urllib.parse.urlparse(endpoint).query else "?"
@@ -2093,5 +2413,5 @@ def _discard_captured_image(
         return
 
 
-def _fail(message: str, error_code: str) -> Observation:
-    return Observation(ok=False, result=None, error=message, error_code=error_code)
+def _fail(message: str, error_code: str, diagnostics: dict[str, Any] | None = None) -> Observation:
+    return Observation(ok=False, result=None, error=message, error_code=error_code, diagnostics=diagnostics or None)

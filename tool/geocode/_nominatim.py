@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import os
-import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Protocol, runtime_checkable
+from http.client import IncompleteRead
 
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
+from tool.geocode._geocode import EngineUnavailableError, _open_public_nominatim
 from tool.runtime.result_store import store_result
 
 _DEFAULT_ENDPOINT = "https://nominatim.openstreetmap.org"
@@ -19,8 +21,6 @@ _DEFAULT_LIMIT = 5
 _MAX_LIMIT = 10
 _MAX_QUERIES = 5
 _TIMEOUT_SEC = 30.0
-_RATE_LOCK = threading.Lock()
-_LAST_REQUEST_AT = 0.0
 
 
 class GeocodeInputError(Exception):
@@ -104,32 +104,25 @@ class NominatimClient:
         return raw
 
     def _get(self, path: str, params: dict[str, Any]) -> Any:
-        global _LAST_REQUEST_AT
         url = f"{self._endpoint}/{path}?{urllib.parse.urlencode(params, doseq=True)}"
         request = urllib.request.Request(
             url,
             headers={"User-Agent": self._user_agent, "Accept": "application/json"},
         )
-        with _RATE_LOCK:
-            wait = 1.05 - (time.monotonic() - _LAST_REQUEST_AT)
-            if wait > 0:
-                time.sleep(wait)
-            try:
-                with urllib.request.urlopen(request, timeout=self._timeout_sec) as response:
-                    payload = json.loads(response.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-                raise GeocodeProviderError(
-                    f"Nominatim HTTP {exc.code}: {detail[:200]}",
-                    "provider_error",
-                ) from exc
-            except urllib.error.URLError as exc:
-                raise GeocodeProviderError(f"Nominatim 网络失败: {exc.reason}") from exc
-            except (json.JSONDecodeError, TimeoutError, OSError) as exc:
-                raise GeocodeProviderError(f"Nominatim 调用失败: {exc}") from exc
-            finally:
-                _LAST_REQUEST_AT = time.monotonic()
-        return payload
+        try:
+            body = read_with_retry(request, timeout=self._timeout_sec, read=lambda response: response.read(),
+                                   opener=_open_public_nominatim)
+            return json.loads(body.decode("utf-8"))
+        except EngineUnavailableError as exc:
+            raise GeocodeProviderError(str(exc), exc.error_code) from exc
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise GeocodeProviderError(f"Nominatim HTTP {exc.code}", "provider_error") from exc
+        except (IncompleteRead, OSError) as exc:
+            code, detail = classify_network_error(exc)
+            raise GeocodeProviderError(f"Nominatim：{detail}", code) from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise GeocodeProviderError("Nominatim 返回无效 JSON", "provider_error") from exc
 
 
 def execute_geocode(

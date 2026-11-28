@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import math
 import os
@@ -15,8 +16,11 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Protocol, runtime_checkable
 
+from tool._call_control import current_call
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
 
 _DEFAULT_TOP_K = 10
@@ -255,6 +259,7 @@ class YouTubeMediaSearchProvider:
             headers={"Accept": "application/json"},
             timeout_sec=self._timeout_sec,
             error_prefix="YouTube",
+            metered=True,
         )
         if not isinstance(raw, dict):
             raise EngineUnavailableError("YouTube 回执不是 JSON 对象")
@@ -305,6 +310,7 @@ def _run_search(
         assembled = " ".join(part for part in (query, area.text) if part)
         buckets: list[list[dict[str, Any]]] = []
         used_names: list[str] = []
+        last_error = None
         for provider in providers:
             provider_name = str(getattr(provider, "name", "injected"))
             server_side = provider_name == _PROVIDER_YOUTUBE
@@ -324,6 +330,9 @@ def _run_search(
             try:
                 payload = provider.search(request)
             except EngineUnavailableError as exc:
+                if exc.error_code == "cancelled":
+                    raise
+                last_error = exc
                 provider_errors.append(_redact_secrets(str(exc)))
                 continue
             provider_hits = _normalize_results(
@@ -342,6 +351,8 @@ def _run_search(
             buckets.append(provider_hits[:provider_top_k])
             used_names.append(provider_name)
         if not buckets:
+            if last_error is not None:
+                raise last_error
             message = provider_errors[-1] if provider_errors else "没有可用的媒体检索来源"
             raise EngineUnavailableError(message)
         top_k = min(
@@ -706,45 +717,63 @@ def _http_json(
     headers: dict[str, str],
     timeout_sec: float,
     error_prefix: str,
+    metered: bool = False,
 ) -> Any:
     """请求 JSON。429/503 和连接中断再试两次；其他 HTTP 状态立即失败。"""
 
-    last_transport: Exception | None = None
-    for attempt in range(_HTTP_ATTEMPTS):
-        request = urllib.request.Request(url, method="GET")
-        for key, value in headers.items():
-            request.add_header(key, value)
+    control = current_call.get()
+    deadline = time.monotonic() + timeout_sec
+    if control and control.deadline is not None:
+        deadline = min(deadline, control.deadline)
+    # YouTube deducts quota for searches. Its transport may reconnect only before sending.
+    attempts = 1 if metered else _HTTP_ATTEMPTS
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    previous_failure = None
+    for attempt in range(attempts):
+        if control and (reason := control.stop_reason()):
+            raise EngineUnavailableError(*reason)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise EngineUnavailableError(f"{error_prefix} 请求超时", "timeout")
+        if control and previous_failure is not None:
+            control.record_retry(previous_failure)
+        transport_stage = "before_headers"
         try:
-            with urllib.request.urlopen(request, timeout=timeout_sec) as response:
-                raw = json.loads(response.read().decode("utf-8"))
+            if metered:
+                raw = read_with_retry(request, timeout=remaining, read=lambda response: json.loads(response.read()),
+                                      replay_after_send=False)
+            else:
+                with urllib.request.urlopen(request, timeout=remaining) as response:
+                    transport_stage = "read_body"
+                    raw = json.loads(response.read())
         except urllib.error.HTTPError as exc:
-            if exc.code not in _RETRY_HTTP_STATUS or attempt == _HTTP_ATTEMPTS - 1:
-                detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-                raise EngineUnavailableError(
-                    _redact_secrets(f"{error_prefix} HTTP {exc.code}: {detail[:200]}"),
-                ) from exc
-            time.sleep(_retry_delay(attempt, exc))
-            continue
-        except urllib.error.URLError as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise EngineUnavailableError(f"{error_prefix} 网络失败: {exc.reason}") from exc
-            time.sleep(_retry_delay(attempt))
-            continue
-        except json.JSONDecodeError as exc:
-            raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
-        except (TimeoutError, OSError) as exc:
-            last_transport = exc
-            if attempt == _HTTP_ATTEMPTS - 1:
-                raise EngineUnavailableError(f"{error_prefix} 调用失败: {exc}") from exc
-            time.sleep(_retry_delay(attempt))
-            continue
-        if isinstance(raw, dict) and raw.get("error"):
-            raise EngineUnavailableError(
-                _redact_secrets(f"{error_prefix} 失败: {raw['error']}")[:400],
-            )
-        return raw
-    raise EngineUnavailableError(f"{error_prefix} 网络失败: {last_transport}")
+            try:
+                if exc.code not in _RETRY_HTTP_STATUS or attempt + 1 == attempts:
+                    raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}") from exc
+                previous_failure = {"endpoint_host": urllib.parse.urlsplit(url).hostname, "http_status": exc.code,
+                                    "transport_stage": "response", "retry_count": attempt}
+                delay = _retry_delay(attempt, exc)
+            finally:
+                exc.close()
+        except (json.JSONDecodeError, UnicodeError) as exc:
+            raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            code, reason = classify_network_error(exc)
+            if attempt + 1 == attempts or code not in {"tls_eof", "remote_disconnected", "timeout", "dns_resolution_failed", "connection_refused"}:
+                raise EngineUnavailableError(f"{error_prefix}：{reason}", code) from exc
+            previous_failure = {"endpoint_host": urllib.parse.urlsplit(url).hostname, "error_code": code,
+                                "transport_stage": transport_stage, "retry_count": attempt}
+            delay = _retry_delay(attempt)
+        else:
+            if isinstance(raw, dict) and raw.get("error"):
+                raise EngineUnavailableError(_redact_secrets(f"{error_prefix} 失败: {raw['error']}")[:400])
+            return raw
+        delay = min(delay, max(0, deadline - time.monotonic()))
+        if control:
+            control.cancelled.wait(delay)
+        else:
+            time.sleep(delay)
+    raise AssertionError("unreachable")
 
 
 def _retry_delay(attempt: int, exc: urllib.error.HTTPError | None = None) -> float:

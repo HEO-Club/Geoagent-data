@@ -1,18 +1,23 @@
-"""web_search 共享执行器：中文走 SerpAPI 百度，其余走 SerpAPI Google。"""
+"""web_search 共享执行器，支持 SerpAPI 和 DeepSeek 网页搜索。"""
 
 from __future__ import annotations
 
 import json
+from http.client import IncompleteRead
 import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
 
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._http_retry import read_with_retry
+from tool._network_errors import classify_network_error
+from tool._serpapi_budget import BudgetError, quota_exhausted, run_search
 from tool.contract import Observation, RuntimeContext, declared_inputs
 
 _DEFAULT_TOP_K = 10
@@ -22,6 +27,7 @@ _SERP_MAX_TOP_K = 10
 _ENGINE_SERPAPI_BAIDU = "serpapi_baidu"
 _ENGINE_SERPAPI_GOOGLE = "serpapi_google"
 _DEFAULT_SERPAPI_ENDPOINT = "https://serpapi.com/search.json"
+_DEEPSEEK_ENDPOINT = "https://api.deepseek.com/v1/tools/search"
 _GOOGLE_HL = {
     "en": "en",
     "ja": "ja",
@@ -103,9 +109,13 @@ class SearchInputError(Exception):
 class EngineUnavailableError(Exception):
     """真实网页搜索引擎未配置、被闸门拒绝或调用失败。"""
 
-    def __init__(self, message: str, error_code: str = "engine_unavailable") -> None:
+    def __init__(
+        self, message: str, error_code: str = "engine_unavailable", *,
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.diagnostics = diagnostics or {}
 
 @dataclass(frozen=True)
 class WebSearchRequest:
@@ -115,6 +125,7 @@ class WebSearchRequest:
     top_k: int
     language: str | None = None
     freshness: str | None = None
+    domains: tuple[str, ...] = ()
 
 @runtime_checkable
 class WebSearchEngine(Protocol):
@@ -122,6 +133,83 @@ class WebSearchEngine(Protocol):
 
     def search(self, request: WebSearchRequest) -> dict[str, Any]:
         """提交检索请求，返回 Brave 风格 `{web: {results: [...]}}` 载荷。"""
+
+
+def _deepseek_time_window(freshness: str, now: datetime) -> tuple[datetime, datetime]:
+    relative_days = {"pd": 1, "pw": 7, "pm": 30, "py": 365}
+    if freshness in relative_days:
+        return now - timedelta(days=relative_days[freshness]), now
+    try:
+        first, last = (date.fromisoformat(part) for part in freshness.split("to"))
+        if first > last:
+            raise ValueError
+    except ValueError as exc:
+        raise SearchInputError("time_range 必须为有效且先后有序的日期范围", "invalid_time_range") from exc
+    return datetime.combine(first, time.min, timezone.utc), datetime.combine(last, time.max, timezone.utc)
+
+
+def _published_in_window(value: Any, start: datetime, end: datetime) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        published = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return published.tzinfo is not None and start <= published <= end
+    except ValueError:
+        return False
+
+
+class DeepSeekSearchEngine:
+    """调用独立 Search API，查询和回执均不经过聊天模型。"""
+
+    name = "deepseek"
+    max_top_k = 50
+
+    def __init__(self, api_key: str) -> None:
+        self._api_key = api_key
+
+    def search(self, request: WebSearchRequest, *, diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
+        terms = [request.query]
+        if request.language:
+            terms.append(f"lang:{request.language}")
+        window = None
+        if request.freshness:
+            window = _deepseek_time_window(request.freshness, datetime.now(timezone.utc))
+            start, end = (bound.date() for bound in window)
+            # Widen the provider's day-level bounds, then check exact UTC dates.
+            if start > date.min:
+                terms.append(f"after:{start - timedelta(days=1)}")
+            if end < date.max:
+                terms.append(f"before:{end + timedelta(days=1)}")
+        query = " ".join(terms)
+        if len(query) > 128:
+            raise SearchInputError("DeepSeek 查询含筛选条件最多 128 个字符，请缩短检索词", "invalid_query")
+        raw = _http_json(
+            _DEEPSEEK_ENDPOINT,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self._api_key}"},
+            timeout_sec=_DEFAULT_TIMEOUT_SEC,
+            error_prefix="DeepSeek Search",
+            json_body={"query": query, "count": request.top_k, "need_content": False},
+            diagnostics=diagnostics,
+        )
+        if not isinstance(raw, dict) or not isinstance(raw.get("results"), list):
+            raise EngineUnavailableError("DeepSeek Search 回执缺少 results 数组")
+        rows = []
+        for item in raw["results"]:
+            if not isinstance(item, dict):
+                continue
+            if window and not _published_in_window(item.get("date"), *window):
+                continue
+            url = _clean_url(item.get("url"))
+            if not url:
+                continue
+            host = urllib.parse.urlsplit(url).hostname or ""
+            if request.domains and not any(
+                host == domain or host.endswith("." + domain) for domain in request.domains
+            ):
+                continue
+            rows.append({"url": url, "title": item.get("title"), "description": item.get("snippet")})
+        return {"web": {"results": rows}}
+
 
 class SerpApiGoogleSearchEngine:
     """SerpAPI Google 网页搜索适配器；英文及其他非中文查询使用。"""
@@ -140,7 +228,7 @@ class SerpApiGoogleSearchEngine:
         self._endpoint = endpoint
         self._timeout_sec = timeout_sec
 
-    def search(self, request: WebSearchRequest) -> dict[str, Any]:
+    def search(self, request: WebSearchRequest, *, diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
         params: dict[str, str] = {
             "engine": "google",
             "q": request.query,
@@ -159,6 +247,7 @@ class SerpApiGoogleSearchEngine:
             headers={"Accept": "application/json"},
             timeout_sec=self._timeout_sec,
             error_prefix="SerpAPI Google",
+            diagnostics=diagnostics,
         )
         if not isinstance(raw, dict):
             raise EngineUnavailableError("SerpAPI Google 回执不是 JSON 对象")
@@ -182,7 +271,7 @@ class SerpApiBaiduSearchEngine:
         self._endpoint = endpoint
         self._timeout_sec = timeout_sec
 
-    def search(self, request: WebSearchRequest) -> dict[str, Any]:
+    def search(self, request: WebSearchRequest, *, diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
         params: dict[str, str] = {
             "engine": "baidu",
             "q": request.query,
@@ -194,6 +283,7 @@ class SerpApiBaiduSearchEngine:
             headers={"Accept": "application/json"},
             timeout_sec=self._timeout_sec,
             error_prefix="SerpAPI Baidu",
+            diagnostics=diagnostics,
         )
         if not isinstance(raw, dict):
             raise EngineUnavailableError("SerpAPI Baidu 回执不是 JSON 对象")
@@ -232,6 +322,7 @@ def _run_search(
         inputs = declared_inputs(
             inputs, "query", "domains", "language", "time_range", "top_k"
         )
+    diagnostics = {"stage": "configuration"}
     try:
         query = _parse_query(inputs.get("query"))
         domains, site = _parse_scope(operation, inputs)
@@ -240,9 +331,10 @@ def _run_search(
         )
         freshness, unsupported_time = _parse_freshness(inputs.get("time_range"))
         requested_top_k = _parse_top_k(inputs.get("top_k"))
-        assembled = _with_site_operators(query, domains)
         engine = _resolve_engine(ctx, query=query, language=language)
         engine_name = str(getattr(engine, "name", "injected"))
+        diagnostics = {"provider": engine_name, "stage": "search"}
+        assembled = _with_site_operators(query, domains, grouped=engine_name != "deepseek")
         # 百度网页搜索没有 freshness 对应参数，已解析的时间范围只记不支持。
         if engine_name == _ENGINE_SERPAPI_BAIDU and freshness is not None:
             if unsupported_time is None:
@@ -255,13 +347,29 @@ def _run_search(
             top_k=top_k,
             language=language,
             freshness=freshness,
+            domains=tuple(domains),
         )
-        payload = engine.search(request)
+        budget = None
+        transport = {}
+        if isinstance(engine, (SerpApiGoogleSearchEngine, SerpApiBaiduSearchEngine)):
+            payload, budget = run_search(
+                ctx, service="web", api_key=engine._api_key,
+                request_key=[engine_name, engine._endpoint, asdict(request)],
+                fetch=lambda: engine.search(request, diagnostics=transport),
+            )
+        elif isinstance(engine, DeepSeekSearchEngine):
+            payload = engine.search(request, diagnostics=transport)
+        else:
+            payload = engine.search(request)
     except SearchInputError as exc:
         return _fail(str(exc), exc.error_code)
-    except EngineUnavailableError as exc:
-        return _fail(str(exc), exc.error_code)
+    except (EngineUnavailableError, BudgetError) as exc:
+        if isinstance(exc, EngineUnavailableError):
+            diagnostics.update(exc.diagnostics)
+        return Observation(ok=False, error=str(exc), error_code=exc.error_code, diagnostics=diagnostics)
 
+    if transport.get("retry_count"):
+        diagnostics.update(transport)
     results = _normalize_results(payload, top_k=top_k)
     # A search handle must survive intervening page/map calls and later searches.
     # Keep first-search ws_1 compatibility, but never reuse it for another URL.
@@ -277,6 +385,8 @@ def _run_search(
         "query": assembled,
         "top_k": top_k,
     }
+    if budget:
+        applied["serpapi_budget"] = budget
     if site is not None:
         applied["site"] = site
     elif domains:
@@ -299,7 +409,7 @@ def _run_search(
         "applied": applied,
         "assumptions": list(_ASSUMPTIONS),
     }
-    return Observation(ok=True, result=_strip_forbidden(result))
+    return Observation(ok=True, result=_strip_forbidden(result), diagnostics=diagnostics)
 
 def _parse_query(raw: Any) -> str:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
@@ -369,14 +479,14 @@ def _normalize_site(value: str) -> str:
         return host
     return text.split("/")[0].strip().lower()
 
-def _with_site_operators(query: str, domains: list[str]) -> str:
+def _with_site_operators(query: str, domains: list[str], *, grouped: bool = True) -> str:
     if not domains:
         return query
     if len(domains) == 1:
         constraint = f"site:{domains[0]}"
     else:
         joined = " OR ".join(f"site:{item}" for item in domains)
-        constraint = f"({joined})"
+        constraint = f"({joined})" if grouped else joined
     return f"{query} {constraint}".strip()
 
 def _parse_language(raw: Any) -> tuple[str | None, Any | None]:
@@ -491,9 +601,17 @@ def _resolve_engine(
         raise EngineUnavailableError(
             "ALLOW_REAL_TOOL_API=false，禁止调用真实网页搜索 API",
         )
+    provider = _env_value("WEB_SEARCH_PROVIDER", "serpapi").lower()
+    if provider == "deepseek":
+        key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+        if not key:
+            raise EngineUnavailableError("未配置 DEEPSEEK_API_KEY", diagnostics={"provider": "deepseek"})
+        return DeepSeekSearchEngine(key)
+    if provider != "serpapi":
+        raise EngineUnavailableError("WEB_SEARCH_PROVIDER 必须为 serpapi 或 deepseek")
     api_key = _serpapi_api_key()
     if not api_key:
-        raise EngineUnavailableError("未配置 SERPAPI_API_KEY 或 SERPAPI_KEY")
+        raise EngineUnavailableError("未配置 SERPAPI_API_KEY 或 SERPAPI_KEY", diagnostics={"provider": "serpapi"})
     endpoint = _validated_https_endpoint(
         "SERPAPI_ENDPOINT",
         _DEFAULT_SERPAPI_ENDPOINT,
@@ -634,29 +752,52 @@ def _http_json(
     headers: dict[str, str],
     timeout_sec: float,
     error_prefix: str,
+    json_body: dict[str, Any] | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> Any:
-    request = urllib.request.Request(url, method="GET")
+    data = None if json_body is None else json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(url, data=data)
     for key, value in headers.items():
-        request.add_header(key, value)
-    # One bounded retry for transport failures only; never retry auth/quota or
-    # empty-result responses. Repeating a search may consume provider credits.
-    for attempt in range(2):
+        request.add_unredirected_header(key, value)
+    transport = diagnostics if diagnostics is not None else {}
+    try:
+        raw = read_with_retry(
+            request, timeout=min(timeout_sec, 30), read=lambda response: json.loads(response.read().decode("utf-8")),
+            replay_after_send=False, diagnostics=transport,
+        )
+    except urllib.error.HTTPError as exc:
+        error_diagnostics = {"http_status": exc.code, "retry_count": transport.get("retry_count", 0)}
         try:
-            with urllib.request.urlopen(request, timeout=min(timeout_sec, 30)) as response:
-                raw = json.loads(response.read().decode("utf-8"))
-            break
-        except urllib.error.HTTPError as exc:
-            raise EngineUnavailableError(f"{error_prefix} HTTP {exc.code}（检查权限/额度或服务状态）") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            if attempt == 1:
-                raise EngineUnavailableError(f"{error_prefix} 网络失败（已重试一次）: {type(exc).__name__}") from exc
-        except json.JSONDecodeError as exc:
-            raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON") from exc
+            detail = exc.read(4096).decode("utf-8", errors="replace") if exc.fp else ""
+        except (IncompleteRead, OSError):
+            detail = ""
+        finally:
+            exc.close()
+        if error_prefix.startswith("SerpAPI") and quota_exhausted(detail):
+            raise EngineUnavailableError(
+                f"SerpAPI HTTP {exc.code}：账户搜索额度已耗尽", "quota_exhausted", diagnostics=error_diagnostics,
+            ) from exc
+        if exc.code == 429:
+            raise EngineUnavailableError(
+                f"{error_prefix} HTTP 429：请求受限，账户余额需另行核实", "rate_limited", diagnostics=error_diagnostics,
+            ) from exc
+        raise EngineUnavailableError(
+            f"{error_prefix} HTTP {exc.code}（检查权限/额度或服务状态）", diagnostics=error_diagnostics,
+        ) from exc
+    except (IncompleteRead, OSError) as exc:
+        code, reason = classify_network_error(exc)
+        raise EngineUnavailableError(f"{error_prefix}：{reason}", code, diagnostics=transport) from exc
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise EngineUnavailableError(f"{error_prefix} 返回无效 JSON", diagnostics=transport) from exc
     if isinstance(raw, dict) and raw.get("error"):
-        empty = raw.get('error') in {
+        if error_prefix.startswith("SerpAPI") and quota_exhausted(raw["error"]):
+            raise EngineUnavailableError("SerpAPI 账户搜索额度已耗尽", "quota_exhausted")
+        if isinstance(raw["error"], dict):
+            raise EngineUnavailableError(f"{error_prefix} 返回了 API 错误")
+        empty = raw.get('error') in (
             "Google hasn't returned any results for this query.",
             "Baidu hasn't returned any results for this query.",
-        }
+        )
         if not empty or raw.get('search_metadata', {}).get('status') == 'Error':
             raise EngineUnavailableError(f"{error_prefix} 失败: {raw['error']}")
     return raw
@@ -710,8 +851,12 @@ def _clean_url(raw: Any) -> str:
     text = raw.strip()
     if not text:
         return ""
-    parsed = urllib.parse.urlparse(text)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    try:
+        parsed = urllib.parse.urlparse(text)
+        hostname = parsed.hostname
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not hostname:
         return ""
     return text
 

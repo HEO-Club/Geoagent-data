@@ -2,10 +2,10 @@ import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile, mkdir, readdir, rename } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, readdir, rename, unlink, rmdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { RpcClient, discoverCodex, pythonPath, exec, RESULT_SCHEMA, buildInstructions, toPublicTool, selectExtraHighEffort } from './lib/codex.mjs';
-import { publicSourceUrls, applyCoordinatePolicy } from './lib/positioning.mjs';
+import { addSpatialEvidenceLimitations, publicSourceUrls, applyCoordinatePolicy } from './lib/positioning.mjs';
 import { makeRedactor, decodeImage, validateRequest, normalizeResult } from './lib/security.mjs';
 import { CodexMessageStream } from './lib/streaming.mjs';
 import { mapFromAnswer, needsMapLookup, mapFromGeocode } from './lib/map-reference.mjs';
@@ -17,6 +17,18 @@ import { createFinalizationReminder } from './lib/budget.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.dirname(HERE);
 const ACTIVE = new Set(['queued', 'running']);
+function attachImagePaths(run, extensions) {
+  if (!Array.isArray(extensions) || extensions.length > 8 || extensions.some(ext => !['png', 'jpg', 'webp'].includes(ext))) {
+    throw new Error('图片记录格式无效');
+  }
+  run.imageExtensions = extensions;
+  run.imageExtension = extensions[0];
+  run.imagePaths = extensions.map((ext, i) => path.join(run.dir, `${i ? 'input-' + (i + 1) : 'input'}.${ext}`));
+  run.imagePath = run.imagePaths[0];
+  run.imageCount = extensions.length;
+  run.imageUrls = extensions.map((_, i) => `/api/runs/${run.id}/${i ? 'images/' + (i + 1) : 'image'}`);
+  run.imageUrl = run.imageUrls[0] || null;
+}
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs':'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.geojson':'application/geo+json; charset=utf-8' };
 
@@ -34,6 +46,9 @@ async function readSkills() {
 
 export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.join(ROOT, '.cache', 'geoagent-web-demo'), referenceStore = path.resolve(store)+'-references', liveRunner = null, probeOverride = null, demoSpeed = 1, allowReplay = false, mapGeocoder = null } = {}) {
   await mkdir(store, { recursive: true });
+  // MCP and the post-run geocoder run in separate Python processes.
+  const budgetEnvironment = {GEOAGENT_DEFAULT_SERPAPI_BUDGET_DB:path.resolve(store, 'serpapi-' + randomUUID() + '.sqlite')};
+  if (process.env.SERPAPI_BUDGET_DB) budgetEnvironment.SERPAPI_BUDGET_DB = path.resolve(process.env.SERPAPI_BUDGET_DB);
   const skills = await readSkills();
   const redact = makeRedactor(path.join(ROOT, '.env'));
   const python = pythonPath(ROOT);
@@ -46,7 +61,7 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
   let creating = false;
   let probeCache = null; let probeAt = 0; let probePending = null;
   const publicRun = run => {
-    const { dir, imagePath, rpc, ...rest } = run;
+    const { dir, imagePath, imagePaths, rpc, ...rest } = run;
     return rest;
   };
   for (const id of await readdir(store)) {
@@ -54,7 +69,7 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
     try {
       const run = JSON.parse(await readFile(path.join(store, id, 'run.json'), 'utf8'));
       run.dir = path.join(store, id);
-      if (run.imageExtension) run.imagePath = path.join(run.dir, 'input.' + run.imageExtension);
+      attachImagePaths(run, run.imageExtensions ?? (run.imageExtension ? [run.imageExtension] : []));
       if (ACTIVE.has(run.status)) {
         run.status = 'interrupted';
         run.finishedAt = run.events.at(-1)?.at || run.createdAt;
@@ -127,7 +142,7 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
       if (control.cancelled) return;
       if (!status.codex.available || !status.codex.authenticated) throw new Error('本机 Codex 未安装或未登录。请在终端执行 codex login 后重试。');
       if (!status.mcp.available) throw new Error('项目 Python/MCP 依赖不可用。请配置 GEOAGENT_PYTHON 或安装 requirements.txt。');
-      const bridgeInfo = JSON.parse((await exec(python, [path.join(HERE, 'mcp_bridge.py'), '--probe'], { cwd: ROOT, windowsHide: true, timeout: 20000, env: { ...process.env, PYTHONUTF8: '1' } })).stdout);
+      const bridgeInfo = JSON.parse((await exec(python, [path.join(HERE, 'mcp_bridge.py'), '--probe'], { cwd: ROOT, windowsHide: true, timeout: 20000, signal: control.abort.signal, env: { ...process.env, PYTHONUTF8: '1' } })).stdout);
       const args = ['app-server', '-c', 'web_search="disabled"'];
       for (const name of ['shell_tool', 'multi_agent', 'apps', 'plugins', 'computer_use', 'browser_use', 'image_generation', 'code_mode', 'memories']) args.push('-c', `features.${name}=false`);
       // Do not mutate ~/.codex/config.toml or reuse unrelated user MCP servers.
@@ -135,9 +150,14 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
         if (!/^[A-Za-z0-9_-]+$/.test(name)) throw new Error('本机 MCP 配置含非标准服务名；请为演示使用仅含字母、数字、下划线或连字符的服务名。');
         args.push('-c', `mcp_servers.${name}.enabled=false`);
       }
-      const rpc = new RpcClient(await discoverCodex(), args, { cwd: run.dir, env: { ...process.env } });
+      const binary = await discoverCodex();
+      if (control.cancelled) return;
+      const rpc = new RpcClient(binary, args, { cwd: run.dir, env: { ...process.env } });
       control.rpc = rpc;
       let threadId; let turnId; let toolCalls = 0; const sources = new Set();
+      const deliveredImages = new Set();
+      let searchCount = 0, spatialCheckStarted = false, verificationPromptSent = false;
+      run.searchAuditVersion = 1;
       const remind = createFinalizationReminder({
         active:()=>ACTIVE.has(run.status)&&!!threadId&&!!turnId&&!control.cancelled,
         send:text=>rpc.request('turn/steer',{threadId,expectedTurnId:turnId,input:[{type:'text',text}]},10000),
@@ -148,6 +168,7 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
       const finished = new Promise((resolve, reject) => { finishResolve = resolve; finishReject = reject; });
       // Mark handled immediately, including early connection failures before await.
       finished.catch(() => {});
+      control.abort.signal.addEventListener('abort', () => finishReject(new Error('任务已停止')), { once: true });
       rpc.onClose = error => { if (ACTIVE.has(run.status)) finishReject(error); };
       rpc.onNotification = (method, params) => {
         if (!ACTIVE.has(run.status)) return;
@@ -157,7 +178,18 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
         messages.onNotification(method, params);
         if (['item/started', 'item/completed'].includes(method) && item?.type === 'mcpToolCall' && item.server === 'geoagent') {
           if (method === 'item/completed') for (const url of publicSourceUrls(item)) sources.add(redact(url));
-          emit(run, 'tool', toPublicTool(item, method === 'item/completed', redact));
+          const receipt = toPublicTool(item, method === 'item/completed', redact);
+          emit(run, 'tool', receipt);
+          if (receipt.comparisonImageId) deliveredImages.add(receipt.comparisonImageId);
+          if (/^(map_layer_query|streetview_query|osm_query)__/.test(item.tool)) spatialCheckStarted = true;
+          if (method === 'item/completed' && item.tool.startsWith('web_search__')) {
+            searchCount++;
+            if (searchCount >= 3 && run.imagePath && !spatialCheckStarted && !verificationPromptSent && turnId && toolCalls < 12) {
+              verificationPromptSent = true;
+              void rpc.request('turn/steer', {threadId, expectedTurnId:turnId, input:[{type:'text',
+                text:'已进行多轮网页检索。若已有具体公共地点候选，请用地图或街景对照一处能排除候选的空间关系。若线索仅到国家级，说明缺少哪项证据，勿随机取点。'}]}, 10000).catch(()=>{});
+            }
+          }
           if(method==='item/completed'&&toolCalls>=12)void remind('已完成至少12次工具调用，需要为最终回答保留预算');
           if (method === 'item/started' && ++toolCalls > 20) { rpc.request('turn/interrupt', { threadId, turnId }).catch(() => {}); finishReject(new Error('已达到本次 20 次工具调用上限，请补充线索后再试。')); }
         }
@@ -168,7 +200,11 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
         }
         if (method === 'error' && !params.willRetry) finishReject(new Error(params.error?.message || 'Codex 服务错误'));
       };
-      watchdog = setTimeout(() => finishReject(new Error('本次调查超过 15 分钟，已停止；可补充线索后重试。')), 15 * 60 * 1000);
+      watchdog = setTimeout(() => {
+        if (threadId && turnId) rpc.request('turn/interrupt', { threadId, turnId }, 3000).catch(() => {});
+        finishReject(new Error('本次调查超过 15 分钟，已停止；可补充线索后重试。'));
+        rpc.close();
+      }, 15 * 60 * 1000);
       await rpc.initialize();
       if (control.cancelled) return;
       const models = await rpc.request('model/list', {});
@@ -179,27 +215,36 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
         // The user explicitly consents before a live run. Only this privacy-filtered
         // GeoAgent server is preapproved; all other MCPs and permission requests are denied.
         default_tools_approval_mode: 'approve', supports_parallel_tool_calls: false,
-        startup_timeout_sec: 45, tool_timeout_sec: 90,
-        env: { GEOAGENT_MCP_WORKSPACE: path.join(run.dir, 'tools'), GEOAGENT_MCP_FILE_ROOTS: run.dir,
-          GEOAGENT_MCP_IMAGES: run.imagePath || '', PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' } };
+        startup_timeout_sec: 45, tool_timeout_sec: 130,
+        env: { ...budgetEnvironment, ...Object.fromEntries(['SERPAPI_MAX_REQUESTS','SERPAPI_MAX_WEB_REQUESTS','POI_DEFAULT_PROVIDER','WEB_SEARCH_PROVIDER','GEOCODE_PROVIDER',
+            'WEB_PAGE_READ_JS_ENGINE','WEB_PAGE_READ_BROWSER_CHANNEL']
+            .filter(key => process.env[key]).map(key => [key, process.env[key]])),
+          GEOAGENT_MCP_WORKSPACE: path.join(run.dir, 'tools'), GEOAGENT_MCP_FILE_ROOTS: run.dir,
+          GEOAGENT_MCP_IMAGES: run.imagePaths.join(';'), PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' } };
       const started = await rpc.request('thread/start', { cwd: run.dir, model, ephemeral: true, approvalPolicy: 'never', sandbox: 'read-only',
         developerInstructions: buildInstructions(selected), config: { 'mcp_servers.geoagent': mcpConfig } });
       threadId = started.thread.id; control.threadId = threadId;
       if (control.cancelled) return;
-      emit(run, 'connection', { engine: { provider: 'codex-app-server', model, effort, threadId, status: 'ready', imageAttached: !!run.imagePath } });
+      emit(run, 'connection', { engine: { provider: 'codex-app-server', model, effort, threadId, status: 'ready', imageAttached: !!run.imagePath, imageCount: run.imageCount } });
       emit(run, 'phase', { label: '调查开始', detail: `${selected.length} 项调查技能已加载 · 地理工具已就绪` });
       const input = [{ type: 'text', text: buildModelInput(run) }];
-      if (run.imagePath) input.push({ type: 'localImage', path: run.imagePath });
+      for (const imagePath of run.imagePaths) input.push({ type: 'localImage', path: imagePath });
       // Skills are actually loaded via trusted full-text developer instructions, not cosmetic tags.
       const turn = await rpc.request('turn/start', { threadId, input, effort, outputSchema: RESULT_SCHEMA });
       turnId = turn.turn.id; control.turnId = turnId;
+      if (control.cancelled) return;
       finalizationTimer=setTimeout(()=>void remind('已运行8分钟，需要为最终回答保留时间'),8*60*1000);
       emit(run, 'connection', { engine: { ...run.engine, turnId, status: 'running' } });
-      if (control.cancelled) { await rpc.request('turn/interrupt', { threadId, turnId }).catch(() => {}); return; }
       const output = await finished;
       if (!ACTIVE.has(run.status)) return;
       let parsed;
-      try { parsed = applyCoordinatePolicy(normalizeResult(JSON.parse(output)), [...sources]); } catch { throw new Error('本次未得到有效结构化结论；已保留调查过程，请补充线索重试。'); }
+      try {
+        const answer = applyCoordinatePolicy(normalizeResult(JSON.parse(output)), [...sources], [...deliveredImages]);
+        const receipts = run.events.filter(event => event.type === 'tool' && event.status !== 'running');
+        parsed = addSpatialEvidenceLimitations(answer, receipts);
+      } catch {
+        throw new Error('本次未得到有效结构化结论；已保留调查过程，请补充线索重试。');
+      }
       run.sourceUrls = [...sources];
       run.resultAt = new Date().toISOString();
       emit(run, 'result', { result: parsed });
@@ -212,7 +257,7 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
           let payload;
           if (mapGeocoder) payload = await mapGeocoder(parsed.location);
           else {
-            const pending = exec(python, [path.join(HERE,'mcp_bridge.py'),'--geocode-result'], {cwd:ROOT,windowsHide:true,timeout:35000,signal:control.abort.signal,env:{...process.env,PYTHONUTF8:'1'}});
+            const pending = exec(python, [path.join(HERE,'mcp_bridge.py'),'--geocode-result'], {cwd:ROOT,windowsHide:true,timeout:35000,signal:control.abort.signal,env:{...process.env,...budgetEnvironment,PYTHONUTF8:'1'}});
             pending.child.stdin.end(JSON.stringify({query:parsed.location}));
             payload=JSON.parse((await pending).stdout);
           }
@@ -262,19 +307,31 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
     creating = true;
     try {
     const valid = validateRequest(body, skills);
-    const decoded = body.image ? decodeImage(body.image) : null;
-    const id = randomUUID(); const dir = path.join(store, id);
-    await mkdir(dir, { recursive: true });
-    let imagePath,pixelSha256;
-    if (decoded) {
-      imagePath = path.join(dir, `input.${decoded.extension}`);
-      await writeFile(imagePath, decoded.bytes, { mode: 0o600 });
-      try { const validation=await exec(python, [path.join(HERE, 'mcp_bridge.py'), '--validate-image', imagePath], { windowsHide: true, timeout: 10000, env: { ...process.env, PYTHONUTF8: '1' } });pixelSha256=JSON.parse(validation.stdout).pixelSha256; }
-      catch { throw new Error('图片无法解码、尺寸过大或本机缺少 Pillow；请上传有效图片。'); }
+    const decoded = (body.images ?? (body.image ? [body.image] : [])).map(decodeImage);
+    if (decoded.reduce((sum, image) => sum + image.bytes.length, 0) > 10 * 1024 * 1024) {
+      throw new Error('本题图片合计不得超过 10 MB');
     }
-    const run = { ...valid, id, dir, imagePath, imageExtension: decoded?.extension, imageUrl: decoded ? `/api/runs/${id}/image` : null,
-      createdAt: new Date().toISOString(), status: 'running', events: [] };
-    const guidance=valid.mode==='live'&&decoded?matchCaseGuide({prompt:valid.prompt,imageSha256: textSha256(decoded.bytes),pixelSha256,enabled:body.useCaseGuide!==false}):null;
+    const id = randomUUID(); const dir = path.join(store, id);
+    await mkdir(dir);
+    const run = { ...valid, id, dir, createdAt: new Date().toISOString(), status: 'running', events: [] };
+    attachImagePaths(run, decoded.map(image => image.extension));
+    run.imageHashes = decoded.map(image => textSha256(image.bytes));
+    let pixelSha256;
+    try {
+      for (const [i, image] of decoded.entries()) {
+        await writeFile(run.imagePaths[i], image.bytes, { mode: 0o600 });
+        const validation = await exec(python, [path.join(HERE, 'mcp_bridge.py'), '--validate-image', run.imagePaths[i]],
+          { windowsHide: true, timeout: 10000, env: { ...process.env, PYTHONUTF8: '1' } });
+        const metadata = JSON.parse(validation.stdout);
+        if (!metadata.valid || !/^[0-9a-f]{64}$/.test(metadata.pixelSha256)) throw new Error('invalid image');
+        if (i === 0) pixelSha256 = metadata.pixelSha256;
+      }
+    } catch {
+      await Promise.allSettled(run.imagePaths.map(file => unlink(file)));
+      await rmdir(dir);
+      throw new Error('图片无法解码、尺寸过大或本机缺少 Pillow；请检查本题的所有图片。');
+    }
+    const guidance=valid.mode==='live'&&decoded.length===1?matchCaseGuide({prompt:valid.prompt,imageSha256:run.imageHashes[0],pixelSha256,enabled:body.useCaseGuide!==false}):null;
     if(guidance){run.guidance=guidance;run.modelInputSha256=textSha256(buildModelInput(run));}
     runs.set(id, run); await persist(run);
     emit(run, 'phase', { label: valid.mode === 'demo' ? '演示准备' : '准备真实调查', detail: '输入已保存在本机。刷新网页不会丢失任务。' });
@@ -308,7 +365,7 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
       if (req.method === 'GET' && url.pathname === '/api/status') return send(200, await probe());
       if (req.method === 'GET' && url.pathname === '/api/runs') return send(200, { runs: [...runs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map(r => { const p = publicRun(r); return { ...p, events: [] }; }) });
       if (req.method === 'POST' && url.pathname === '/api/runs') return send(201, await startRun(await jsonBody(req)));
-      const match = /^\/api\/runs\/([a-f0-9-]{36})(?:\/(events|image|cancel|report|evaluation))?$/.exec(url.pathname);
+      const match = /^\/api\/runs\/([a-f0-9-]{36})(?:\/(events|image|images\/([1-8])|cancel|report|evaluation))?$/.exec(url.pathname);
       if (match) {
         const run = runs.get(match[1]); if (!run) return send(404, { error: '调查不存在' });
         if(match[2]==='evaluation'){
@@ -327,7 +384,13 @@ export async function createApp({ store = process.env.GEOAGENT_WEB_DATA || path.
         if (req.method !== 'GET') return send(405, { error: '不支持的请求方法' });
         if (!match[2]) return send(200, publicRun(run));
         if (match[2] === 'report') { res.setHeader('Content-Disposition', `attachment; filename="geoagent-${run.id}.json"`); return send(200, publicRun(run)); }
-        if (match[2] === 'image' && run.imagePath) { res.writeHead(200, { 'Content-Type': MIME[path.extname(run.imagePath)] }); return res.end(await readFile(run.imagePath)); }
+        if (match[2] === 'image' || match[3]) {
+          const file = run.imagePaths[Number(match[3] || 1) - 1];
+          if (!file || !existsSync(file)) return send(404, {error:'图片不存在'});
+          const bytes = await readFile(file);
+          res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] });
+          return res.end(bytes);
+        }
         if (match[2] === 'events') {
           res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
           const after = Math.max(0, Number(req.headers['last-event-id'] || url.searchParams.get('after')) || 0);

@@ -16,7 +16,8 @@ def execute(
     """执行地名/地址与 WGS84 坐标之间的候选映射。"""
 
     extras = ctx.extras if ctx is not None else {}
-    if extras.get("geocode_client") is not None:
+    if (extras.get("geocode_client") is not None and not inputs.get("country_code")
+            and inputs.get("provider") in (None, "auto", "global", "nominatim")):
         from tool.geocode._nominatim import execute_geocode
 
         return execute_geocode(purpose=purpose, inputs=inputs, ctx=ctx)
