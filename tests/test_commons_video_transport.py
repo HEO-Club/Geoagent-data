@@ -18,6 +18,12 @@ from tool.video_frame_extract import _extract
 MEDIA = "https://upload.wikimedia.org/wikipedia/commons/8/8f/clip.webm"
 
 
+@pytest.fixture(autouse=True)
+def direct_connection(monkeypatch):
+    # These tests exercise the direct HTTPS and system curl paths on every host.
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+
+
 def phase(error, name):
     error.page_transport_stage = name
     return urllib.error.URLError(error)

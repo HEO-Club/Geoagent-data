@@ -8,7 +8,7 @@ from typing import Any
 from PIL import Image, ImageEnhance, ImageOps
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
-from tool.runtime.image_store import ImageResolveError, put_image, resolve_image_ref
+from tool.runtime.image_store import ImageResolveError, put_image, resolve_image_ref, to_display_depth
 from tool.runtime.file_io import retry_file_busy
 
 _ENHANCE_KEYS = frozenset({"brightness", "contrast", "sharpness", "shadows"})
@@ -92,11 +92,16 @@ def _run_edit(
     except ImageResolveError as exc:
         return _fail(str(exc), exc.error_code)
 
+    adjustments = _parse_adjustments(inputs.get("adjustments"))
+    if adjustments is None:
+        return _fail("adjustments 必须是对象", "invalid_adjustments")
+    deltas, ignored = adjustments
     try:
         with retry_file_busy(Image.open, source_path) as opened:
             _check_pixel_count(opened.size, ctx, "max_input_image_pixels")
-            source = ImageOps.exif_transpose(opened)
-            if source.mode == "P":
+            display_source = to_display_depth(opened) if any(deltas.values()) or "transparency" in opened.info else opened
+            source = ImageOps.exif_transpose(display_source)
+            if source.mode == "P" or "transparency" in source.info:
                 source = source.convert("RGBA")
     except RegionError as exc:
         return _fail(str(exc), exc.error_code)
@@ -126,7 +131,6 @@ def _run_edit(
             return _fail(str(exc), exc.error_code)
 
     applied: dict[str, Any] = {"operation": operation}
-    ignored: dict[str, Any] = {}
 
     if operation == "crop":
         assert box is not None
@@ -157,34 +161,28 @@ def _run_edit(
         applied["region"] = list(box)
         applied["scale"] = scale
     else:
-        parsed = _parse_adjustments(inputs.get("adjustments"))
-        if parsed is None:
-            return _fail("adjustments 必须是对象", "invalid_adjustments")
-        deltas, extra = parsed
         if box is not None:
             result_image = _enhance_image(source.crop(box), deltas)
             applied["region"] = list(box)
         else:
             result_image = _enhance_image(source, deltas)
         applied["adjustments"] = deltas
-        if extra:
-            ignored.update(extra)
 
-    if operation == "enhance":
-        suffix = _parse_output_format(inputs.get("output_format"))
-        if suffix is None:
-            return _fail("output_format 必须是 png、jpeg 或 webp", "invalid_adjustments")
-        if inputs.get("output_format") is not None:
-            applied["output_format"] = suffix
-    else:
-        suffix = "png"
+    suffix = _parse_output_format(inputs.get("output_format"))
+    if suffix is None:
+        code = "invalid_adjustments" if operation == "enhance" else "invalid_output_format"
+        return _fail("output_format 必须是 png、jpeg 或 webp", code)
+    if inputs.get("output_format") is not None:
+        applied["output_format"] = suffix
     if ignored:
         applied["ignored"] = ignored
 
     try:
         image_id, output_path = put_image(result_image, source_id=source_id, suffix=suffix, ctx=ctx)
-    except OSError:
-        return Observation(ok=False, error="无法保存编辑后的图片，请检查会话目录的写入权限和可用空间",
+    except OSError as exc:
+        message = ("无法保存编辑后的图片，请检查会话目录的写入权限和可用空间"
+                   if exc.errno is not None else "无法编码或保存编辑后的图片")
+        return Observation(ok=False, error=message,
                            error_code="image_delivery_failed", diagnostics={"stage": "image_delivery"})
     return Observation(
         ok=True,
@@ -394,6 +392,11 @@ def _parse_output_format(raw: Any) -> str | None:
 
 def _enhance_image(image: Image.Image, deltas: dict[str, float]) -> Image.Image:
     result = image
+    if image.mode == "CMYK" and any(deltas.values()):
+        # Pillow's brightness and contrast operations act on channel values.
+        # In CMYK those values represent ink, so adjust the visible RGB colours.
+        result = image.convert("RGB")
+        result.info.pop("icc_profile", None)
     brightness = deltas.get("brightness")
     if brightness:
         result = ImageEnhance.Brightness(result).enhance(_factor(brightness))

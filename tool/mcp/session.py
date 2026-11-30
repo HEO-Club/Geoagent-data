@@ -149,6 +149,7 @@ class McpSession:
         dispatcher = self.dispatcher
         if dispatcher is None:
             from tool import execute as dispatcher
+        previous_area = self.ctx.active_area
         try:
             observation = dispatcher(
                 tool,
@@ -180,6 +181,7 @@ class McpSession:
                 step_index=self.step_index,
                 result=observation.result,
                 resolved_inputs=resolved.value,
+                previous_area=previous_area,
                 observation=observation,
                 step_results=self.step_results,
             )
@@ -247,6 +249,7 @@ def _diagnostic_fields(value: Any) -> dict[str, Any]:
         ("body_status", ("delivered", "unavailable", "not_requested")),
         ("next_action", ("try_alternate_html", "stop")),
         ("fallback_from", ("amap",)),
+        ("transport", ("system_proxy",)),
         ("retry_transport", ("system_curl",)),
     ):
         if value.get(key) in choices:
@@ -286,6 +289,20 @@ def _diagnostic_fields(value: Any) -> dict[str, Any]:
 
 def _public_diagnostics(value: Any) -> dict[str, Any]:
     fields = _diagnostic_fields(value)
+    if fields.get("stage") == "place_resolution" and isinstance(value.get("place_candidates"), list):
+        candidates = []
+        for row in value["place_candidates"][:3]:
+            if not isinstance(row, dict):
+                continue
+            item = {}
+            for key in ("provider", "name", "formatted_address", "match_level"):
+                label = row.get(key)
+                if isinstance(label, str) and label.strip() and not contains_credential_fields(label):
+                    item[key] = " ".join(label.split())[:300]
+            if item.get("name") or item.get("formatted_address"):
+                candidates.append(item)
+        if candidates:
+            fields["place_candidates"] = candidates
     attempts = value.get("attempts") if isinstance(value, dict) else None
     if isinstance(attempts, list):
         bounded = attempts[-OVERPASS_ATTEMPT_LIMIT:] if "endpoint_attempt_count" in fields else attempts[:8]
@@ -301,6 +318,7 @@ def _update_context_after_success(
     step_index: int,
     result: dict[str, Any],
     resolved_inputs: dict[str, Any],
+    previous_area: str | dict[str, Any] | list[Any] | None,
     observation: Observation,
     step_results: dict[int, dict[str, Any]],
 ) -> None:
@@ -308,9 +326,20 @@ def _update_context_after_success(
     ctx.previous_tool_result = result
     ctx.extras["_previous_tool_step"] = step_index
     area = resolved_inputs.get("area")
-    if isinstance(area, str) and area.strip():
-        ctx.active_area = area.strip()
+    applied = result.get("applied")
+    if ctx.active_area is not previous_area:
+        # Some tools publish the resolved WGS84 extent, even for coordinates or a source ID.
         ctx.extras["_active_area_step"] = step_index
+    elif isinstance(area, (str, dict, list)) and area:
+        # Only promote a scope the tool actually used. Several tools echo an
+        # unsupported input in applied.area and record the exclusion alongside it.
+        scope = applied if isinstance(applied, dict) else result
+        excluded = scope.get("unsupported") or {}
+        if scope.get("area") and isinstance(excluded, dict) and excluded.keys().isdisjoint(
+            {"area", "area_text", "bbox", "center", "polygon", "radius_m"}
+        ):
+            ctx.active_area = area.strip() if isinstance(area, str) else area
+            ctx.extras["_active_area_step"] = step_index
     session = observation.session
     if session is None:
         candidate = result.get("session") or result.get("session_id")

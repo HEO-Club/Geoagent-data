@@ -51,6 +51,17 @@ def test_context_references_keep_producing_step_dependency() -> None:
     assert resolved.dependency_steps == [1, 2]
 
 
+def test_current_images_resolves_the_list_and_indexed_images() -> None:
+    images = ["input_0001", "input_0002"]
+    resolved = resolve_inputs(
+        {"current": "$current_image", "all": "$current_images",
+         "first": "$current_images[0]", "second": "$current_images[1]"},
+        ctx=RuntimeContext(current_image=images[1], current_images=images),
+        step_results={}, current_step=1,
+    )
+    assert resolved.value == {"current": images[1], "all": images, "first": images[0], "second": images[1]}
+
+
 @pytest.mark.parametrize(
     ("reference", "code"),
     [

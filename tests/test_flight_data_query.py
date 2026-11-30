@@ -188,6 +188,20 @@ def test_empty_inputs_are_missing_input() -> None:
         assert observation.error_code == "missing_input"
 
 
+@pytest.mark.parametrize(("operation", "selector"), [
+    ("search", {"airports": ["EDDF"]}),
+    ("search", {"route": {"origin": "EDDF", "destination": "EGLL"}}),
+    ("track", {"airports": ["EDDF"]}),
+])
+def test_airport_or_route_cannot_silently_override_area(operation, selector):
+    provider = FakeFlightProvider()
+    observation = _call(operation, provider=provider, inputs={
+        **selector, "flight_number": "DLH123", "date": "2020-01-01", "area": {"bbox": [151, -34, 151.5, -33]},
+    })
+    assert not observation.ok and observation.error_code == "unsupported_filter" and observation.result is None
+    assert not (provider.departure_calls or provider.arrival_calls or provider.state_calls or provider.track_calls)
+
+
 def test_search_flight_number_without_scope_is_missing_input() -> None:
     observation = _call("search", inputs={"flight_number": "DLH123"})
     assert observation.ok is False
@@ -324,6 +338,70 @@ def test_track_empty_path_is_ok_without_invented_points() -> None:
     assert observation.ok is True
     assert observation.result is not None
     assert observation.result["tracks"][0]["waypoints"] == []
+
+
+def test_track_returns_both_flights_by_the_same_aircraft() -> None:
+    first = _sample_flights()[0]
+    second = {**first, "firstSeen": first["firstSeen"] + 86400, "lastSeen": first["lastSeen"] + 86400}
+    provider = FakeFlightProvider(flights=[first, second])
+    observation = _call("track", inputs={
+        "airports": "EDDF", "flight_number": "DLH123",
+        "date": {"start": "2020-01-01T00:00:00Z", "end": "2020-01-02T23:59:59Z"},
+    }, provider=provider)
+    assert observation.ok and len(observation.result["tracks"]) == 2
+    assert provider.track_calls == [(first["icao24"], item["firstSeen"]) for item in (first, second)]
+
+
+def test_open_sky_no_track_object_reports_zero_tracks(monkeypatch):
+    provider = FakeFlightProvider()
+    monkeypatch.setattr(provider, "fetch_track", lambda **kwargs: {})
+    observation = _call("track", inputs={"icao24": "abc123"}, provider=provider)
+    assert observation.ok and observation.result["tracks"] == []
+
+
+@pytest.mark.parametrize("callsign,actual_aircraft,expected", [
+    ("dlh123   ", "ABC123", 1), ("OTHER1", "abc123", 0),
+    (None, "abc123", 0), ("DLH123", "abc124", 0),
+])
+def test_track_intersects_aircraft_and_callsign(monkeypatch, callsign, actual_aircraft, expected):
+    provider = FakeFlightProvider()
+    track = {**_sample_track(), "callsign": callsign, "icao24": actual_aircraft}
+    monkeypatch.setattr(provider, "fetch_track", lambda **kwargs: track)
+    observation = _call("track", inputs={
+        "icao24": "abc123", "flight_number": "DLH123", "date": "2020-01-01",
+    }, provider=provider)
+    assert observation.ok and len(observation.result["tracks"]) == expected
+
+
+def test_circle_filter_excludes_bbox_corners_and_keeps_interior():
+    states = _sample_states()
+    states["states"][0][5:7] = [0.008, 0.008]
+    states["states"][1][5:7] = [0.003, 0.003]
+    provider = FakeFlightProvider(states=states)
+    observation = _call("nearby_traffic", inputs={
+        "area": {"lat": 0, "lon": 0}, "radius_km": 1, "time_range": "2020-01-01T00:00:00Z",
+    }, provider=provider)
+    assert observation.ok and observation.result["count"] == 1
+    assert observation.result["aircraft"][0]["icao24"] == states["states"][1][0]
+
+
+@pytest.mark.parametrize("area", [{"lat": 0, "lon": 179.999}, {"bbox": [179, -1, -179, 1]}])
+def test_circle_crossing_antimeridian_checks_both_sides(monkeypatch, area):
+    provider = FakeFlightProvider()
+    boxes = []
+
+    def states_in_box(*, bbox, time_unix):
+        boxes.append(bbox)
+        rows = _sample_states()["states"]
+        rows[0][5:7] = [-179.999, 0]
+        rows[1][5:7] = [179.999, 0]
+        return {"states": [row for row in rows if bbox.west <= row[5] <= bbox.east]}
+
+    monkeypatch.setattr(provider, "fetch_states", states_in_box)
+    res = _call("nearby_traffic", inputs={"area": area, "radius_km": 1,
+                                          "time_range": "2020-01-01T00:00:00Z"}, provider=provider)
+    assert res.ok and res.result["count"] == 2
+    assert len(boxes) == 2 and all(b.west < b.east for b in boxes)
 
 
 def test_track_area_only_is_state_snapshot() -> None:
@@ -497,6 +575,29 @@ def test_nearby_live_window_omits_time_param() -> None:
     assert observation.ok is True
     assert provider.state_calls
     assert provider.state_calls[0][1] is None
+
+
+@pytest.mark.parametrize("reported", [1577836800, None, "invalid"])
+def test_recent_nearby_separates_requested_and_reported_snapshot_times(monkeypatch, reported):
+    now = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(query_mod, "_utcnow", lambda: now)
+    when = "2019-12-31T23:58:30Z"
+    provider = FakeFlightProvider(states={**_sample_states(), "time": reported})
+    obs = _call("nearby_traffic", inputs={"area": {"bbox": [8.4,49.9,8.8,50.2]}, "time_range": when}, provider=provider)
+    assert obs.ok and provider.state_calls[0][1] is None
+    expected = "2020-01-01T00:00:00Z" if isinstance(reported, int) else None
+    assert obs.result["applied"]["requested_snapshot_time"] == when
+    assert obs.result["time"] == obs.result["applied"]["snapshot_time"] == expected
+    assert all(row["snapshot_time"] == expected for row in obs.result["aircraft"])
+
+
+def test_split_snapshot_has_no_common_time_when_parts_differ(monkeypatch):
+    provider = FakeFlightProvider()
+    responses = iter([1577836800, 1577836810])
+    monkeypatch.setattr(provider, "fetch_states", lambda **_: {**_sample_states(), "time": next(responses)})
+    obs = _call("nearby_traffic", inputs={"area":{"bbox":[179,-1,-179,1]}, "time_range":"2020-01-01"}, provider=provider)
+    assert obs.ok and obs.result["time"] is None
+    assert obs.result["applied"]["snapshot_times"] == ["2020-01-01T00:00:00Z","2020-01-01T00:00:10Z"]
 
 
 def test_authenticated_state_lookback_one_hour(monkeypatch: Any) -> None:

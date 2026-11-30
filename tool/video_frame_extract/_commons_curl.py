@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from tool._call_control import current_call
@@ -53,6 +54,18 @@ def _is_original(url: str) -> bool:
                 and not re.search(r"%[a-fA-F0-9]{2}", path) and _ORIGINAL.fullmatch(path) is not None)
     except (TypeError, ValueError):
         return False
+
+
+def commons_https_proxy(url: str) -> str | None:
+    """Select the host's configured forward proxy only for exact Commons original URLs."""
+    if not _is_original(url):
+        return None
+    proxy = urllib.request.getproxies().get("https")
+    if not proxy or urllib.request.proxy_bypass(_HOST):
+        return None
+    if "://" not in proxy:
+        proxy = "http://" + proxy
+    return proxy
 
 
 def _installed_curl() -> str | None:
@@ -101,6 +114,8 @@ def commons_curl(url: str, *, timeout: float = 2.0) -> str | None:
 
 
 def _verified_addresses(url: str) -> set[str]:
+    if not _is_original(url):
+        raise UnsafeHttpUrlError("仅支持 Commons 原始视频 HTTPS 地址")
     require_public_page_url(url)
     addresses = _page_addresses(_HOST, 443)
     _check_public_addresses(addresses)

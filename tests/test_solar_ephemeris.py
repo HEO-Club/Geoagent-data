@@ -101,6 +101,21 @@ def test_place_name_area_is_missing_input() -> None:
     assert "geocode" in observation.error
 
 
+@pytest.mark.parametrize("wall_time", ["2026-03-08T02:30:00", "2026-11-01T01:30:00"])
+def test_clock_change_requires_a_real_unambiguous_instant(wall_time):
+    result = _sun_position(inputs={"area": {"lat": 40.7, "lon": -74}, "timezone": "America/New_York",
+                                   "datetime": wall_time})
+    assert not result.ok and result.error_code == "invalid_input"
+
+
+@pytest.mark.parametrize(("offset", "utc_hour"), [("-04:00", "05:30"), ("-05:00", "06:30")])
+def test_explicit_offset_resolves_repeated_hour(offset, utc_hour):
+    result = _sun_position(inputs={"area": {"lat": 40.7, "lon": -74}, "timezone": "America/New_York",
+                                   "datetime": "2026-11-01T01:30:00" + offset})
+    assert result.ok
+    assert result.result["applied"]["datetime_utc"] == f"2026-11-01T{utc_hour}:00+00:00"
+
+
 def test_place_name_locations_is_missing_input() -> None:
     observation = _sunset(inputs={"locations": "昆明", "time_range": "2024-06-21"})
     assert observation.ok is False
@@ -255,6 +270,30 @@ def test_multiple_locations_are_hypothesis_conditions() -> None:
     assert "不表示该地点或拍摄时间已被确认" in joined
 
 
+@pytest.mark.parametrize("site,zone,day,hour", [
+    ([174.7633, -36.8485], "Pacific/Auckland", "2026-01-15", 20),
+    ([-122.4194, 37.7749], "UTC", "2026-06-11", 3),
+    ([-122.4194, 37.7749], "America/Los_Angeles", "2026-11-01", 17),
+])
+def test_solar_events_belong_to_requested_civil_date(site, zone, day, hour):
+    obs = _sunset(inputs={"locations": [site], "timezone": zone, "time_range": day})
+    assert obs.ok
+    row = obs.result["results"][0]
+    for field in ("sunrise", "solar_noon", "sunset", "civil_dawn", "civil_dusk"):
+        assert row[field][:10] == day
+    assert datetime.fromisoformat(row["sunset"]).hour == hour
+
+
+def test_sunset_batch_keeps_coordinate_pairs_as_individual_sites() -> None:
+    points = [[13.4, 52.52], [2.35, 48.86], [-0.13, 51.51]]
+    inputs = {"time_range": "2024-03-20", "timezone": "UTC"}
+    batch = _sunset(inputs={**inputs, "locations": points})
+    objects = _sunset(inputs={**inputs, "locations": [dict(lon=x, lat=y) for x, y in points]})
+    assert batch.ok and objects.ok
+    assert batch.result["results"] == objects.result["results"]
+    assert [[r["location"]["lon"], r["location"]["lat"]] for r in batch.result["results"]] == points
+
+
 def test_previous_tool_result_extracts_geocode_location() -> None:
     ctx = RuntimeContext(
         previous_tool_result={
@@ -298,3 +337,56 @@ def test_bbox_uses_centroid_assumption() -> None:
     assert observation.result["applied"]["lat"] == pytest.approx(40.0)
     assert observation.result["applied"]["location_mode"] == "centroid"
     assert any("质心" in item for item in observation.result["assumptions"])
+
+
+def test_bbox_across_antimeridian_matches_explicit_center() -> None:
+    args = {"datetime": "2024-03-20T00:00:00Z", "timezone": "UTC"}
+    box = _sun_position(inputs={**args, "area": {"west": 179, "south": -18, "east": -179, "north": -16}})
+    center = _sun_position(inputs={**args, "area": {"lat": -17, "lon": 180}})
+    assert box.ok and center.ok
+    assert box.result["condition"] == center.result["condition"]
+    assert box.result["elevation_deg"] == pytest.approx(center.result["elevation_deg"])
+
+
+@pytest.mark.parametrize("ring,center", [
+    ([[10, 10], [20, 10], [20, 20], [10, 20]], (15, 15)),
+    ([[179, -18], [-179, -18], [-179, -16], [179, -16]], (180, -17)),
+])
+def test_polygon_centroid_is_invariant_to_first_vertex_winding_and_subdivision(ring, center) -> None:
+    middle = [center[0], ring[0][1]]
+    for vertices in (ring, ring[2:] + ring[:2], ring[::-1], ring[:1] + [middle] + ring[1:]):
+        area = {"type": "Polygon", "coordinates": [vertices + [vertices[0]]]}
+        obs = _sun_position(inputs={"area": area, "datetime": "2024-03-20T00:00:00Z", "timezone": "UTC"})
+        assert obs.ok
+        assert (obs.result["condition"]["lon"], obs.result["condition"]["lat"]) == pytest.approx(center)
+
+
+def test_centroid_weights_all_multipolygon_parts_and_subtracts_holes_across_dateline() -> None:
+    west = [[177, 0], [179, 0], [179, 2], [177, 2], [177, 0]]
+    hole = [[177.5, 0.5], [178.5, 0.5], [178.5, 1.5], [177.5, 1.5], [177.5, 0.5]]
+    east = [[-179, 0], [-177, 0], [-177, 2], [-179, 2], [-179, 0]]
+    area = {"type": "MultiPolygon", "coordinates": [[west, hole], [east]]}
+    obs = _sun_position(inputs={"area": area, "datetime": "2024-03-20T00:00:00Z", "timezone": "UTC"})
+    assert obs.ok
+    assert obs.result["applied"]["lon"] == pytest.approx((3 * 178 + 4 * 182) / 7 - 360)
+    assert obs.result["applied"]["lat"] == pytest.approx(1)
+
+
+@pytest.mark.parametrize(("longitudes", "expected_lon"), [
+    ([179.99, -179.99], 180.0),
+    ([-180.0, 180.0], 180.0),
+    ([-179.0, 178.0, 178.0], 179.0),
+    ([10.0, 11.0, 12.0], 11.0),
+])
+def test_point_collection_centroid_uses_continuous_longitude(longitudes, expected_lon):
+    args = {"datetime": "2026-06-15T12:00:00+12:00", "timezone": "Pacific/Fiji"}
+    expected = _sun_position(inputs={**args, "area": {"lon": expected_lon, "lat": -16.8}})
+    assert expected.ok
+    for order in (longitudes, list(reversed(longitudes))):
+        area = {"type": "FeatureCollection", "features": [
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, -16.8]}, "properties": {}}
+            for lon in order
+        ]}
+        obs = _sun_position(inputs={**args, "area": area})
+        assert obs.ok and obs.result["condition"]["lon"] == pytest.approx(expected_lon)
+        assert obs.result["elevation_deg"] == pytest.approx(expected.result["elevation_deg"])

@@ -8,6 +8,7 @@ from struct import error as StructError
 
 from tool._call_control import current_call
 from tool.runtime.file_io import retry_file_busy
+from tool.runtime.image_store import to_display_depth, to_opaque_rgb
 
 _MAX_MODEL_IMAGES = 2
 _SATELLITE_QUERIES = {
@@ -24,7 +25,8 @@ def _satellite_image_ids(name, result):
     if name in _SATELLITE_QUERIES:
         image_id = result.get('image_id')
         coverage = result.get('coverage')
-        if coverage is False:
+        if coverage is False or (result.get('preview_status') == 'no_valid_pixels'
+                                 and result.get('preview_usable') is False and image_id is None):
             return []
         return [image_id] if image_id or coverage is True else []
     if name == _SATELLITE_COMPARE_TIME:
@@ -84,17 +86,14 @@ def local_image_content(session, name, payload):
         try:
             image_path = session.ctx.image_store.resolve(image_id).resolve()
             image_path.relative_to(session.workspace_dir.resolve())
-            with retry_file_busy(Image.open, image_path) as image:
+            with retry_file_busy(Image.open, image_path) as opened:
+                # Resolve PNG color keys before a resize blends the keyed color with adjacent pixels.
+                image = to_display_depth(opened)
+                if 'transparency' in image.info:
+                    image = image.convert('RGBA')
                 image.thumbnail((1600, 1600))
                 output = io.BytesIO()
-                if satellite and ('A' in image.getbands() or 'transparency' in image.info):
-                    # Keep masked source values invisible when encoding an opaque JPEG.
-                    rgba = image.convert('RGBA')
-                    rgb = Image.new('RGB', rgba.size, (128, 128, 128))
-                    rgb.paste(rgba, mask=rgba.getchannel('A'))
-                else:
-                    rgb = image.convert('RGB')
-                rgb.save(output, format='JPEG', quality=90)
+                to_opaque_rgb(image).save(output, format='JPEG', quality=90)
             blocks.append(ImageContent(type='image', mime_type='image/jpeg', data=base64.b64encode(output.getvalue()).decode('ascii')))
         except (ValueError, OSError, SyntaxError, StructError, AttributeError, Image.DecompressionBombError):
             continue
@@ -116,6 +115,14 @@ def _call_with_verified_images(session, name, arguments):
         if name == 'map_layer_query__load_layer':
             expected_ids = _map_image_ids(result)
             failure_message = '地图图层未能交付预期的地图图片'
+        elif name == 'video_frame_extract__frame_retrieve':
+            frames = result.get('frames') if isinstance(result, dict) else None
+            expected_ids = None
+            if isinstance(frames, list) and 0 < len(frames) <= _MAX_MODEL_IMAGES:
+                ids = [row.get('image_id') if isinstance(row, dict) else None for row in frames]
+                if all(isinstance(token, str) and token for token in ids) and len(set(ids)) == len(ids):
+                    expected_ids = ids
+            failure_message = '视频抽帧未能交付全部请求的帧图像'
         else:
             image_id = result.get('image_id') if isinstance(result, dict) else None
             expected_ids = [image_id] if isinstance(image_id, str) and image_id else None
@@ -135,6 +142,17 @@ def _call_with_verified_images(session, name, arguments):
 
 def call_with_images(session, name, arguments):
     """Return JSON and actual pixels separately; never cache base64 in a result store."""
+    if name == 'video_frame_extract__frame_retrieve':
+        key = '_video_frame_delivery_limit'
+        previous = session.ctx.extras.get(key)
+        session.ctx.extras[key] = _MAX_MODEL_IMAGES
+        try:
+            return _call_with_verified_images(session, name, arguments)
+        finally:
+            if previous is None:
+                session.ctx.extras.pop(key, None)
+            else:
+                session.ctx.extras[key] = previous
     if name == 'map_layer_query__load_layer' or name.startswith('image_edit__'):
         return _call_with_verified_images(session, name, arguments)
     captured = []

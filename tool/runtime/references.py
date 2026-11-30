@@ -11,7 +11,7 @@ from tool.contract import RuntimeContext
 from tool.runtime.harness_models import ReferenceBinding
 
 _BASE_RE = re.compile(
-    r"^\$(?P<base>current_image|current_images|previous_tool_result|active_area|"
+    r"^\$(?P<base>current_images?|previous_tool_result|active_area|"
     r"active_session|step_(?P<step>\d+)_tool_result)(?P<suffix>.*)$"
 )
 _DOT_KEY_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_:-]*)")

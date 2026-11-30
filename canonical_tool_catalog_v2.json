@@ -2163,7 +2163,7 @@
                   "type": "string_or_array",
                   "required": true,
                   "requirement_level": "execution",
-                  "description": "一个或多个时间点（秒或时间码）。",
+                  "description": "时间点可用秒数或时间码。通过 MCP 调用时每次最多交付 2 帧，需要更多帧时请分批请求。",
                   "acquisition_hint": "从当前 Thought、task 或前置工具真实结果中取得 timestamps；来源没有时不得编造。",
                   "context_sources": [],
                   "context_default": null,
@@ -4801,7 +4801,7 @@
               "query"
             ],
             "input_schema": {
-              "description": "按 WGS84 坐标查找附近全景。传地名时先解析地点；海外地名可用 country_code 提示 Google Places。",
+              "description": "可按 WGS84 坐标或地名打开全景。查询具体地标时建议写作“地标名, 城市, 国家”，可附 country_code。成功时 place_match 给出解析依据；同名歧义时请补充行政区或已核实的坐标。",
               "fields": [
                 {
                   "name": "area",

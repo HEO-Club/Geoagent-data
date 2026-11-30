@@ -212,6 +212,7 @@ def create_server(session: McpSession | None = None, *, name: str = SERVER_NAME)
         arguments = params.arguments if isinstance(params.arguments, dict) else {}
         payload, images = await _call_tool(bound, tool_lock, params.name, arguments)
         return CallToolResult(
+            is_error=payload.get("ok") is False,
             content=[
                 TextContent(
                     type="text",

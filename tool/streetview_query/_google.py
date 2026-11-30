@@ -41,6 +41,7 @@ class GoogleStreetviewProvider:
     name = _PROVIDER_GOOGLE
     crs = "wgs84"
     renders_perspective = True
+    max_search_radius_m = _SEARCH_RADIUS_MAX
 
     def __init__(
         self,
@@ -286,7 +287,7 @@ def _year_month(value: Any) -> str | None:
         return None
     if not 1000 <= year <= 2100 or not 1 <= month <= 12:
         return None
-    return f"{year:04d}-{month:02d}-01"
+    return f"{year:04d}-{month:02d}"
 
 
 def _bbox_radius_m(bbox: Any) -> float:

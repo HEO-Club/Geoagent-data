@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import sys
 import time
@@ -125,6 +126,122 @@ def test_result_id_resolves_url_from_previous_search() -> None:
     assert observation.result["applied"]["result_id"] == "ws_1"
 
 
+@pytest.mark.parametrize(("title", "body", "expected"), [
+    ("Buying train tickets", "Passengers can buy tickets at the central railway station. "
+     "A captcha is required only for online reservations. Local trains depart every thirty minutes.", None),
+    ("旅客须知", "旅客可在车站东侧窗口办理业务。网上购票时可能需要输入验证码。"
+     "旅客抵达车站后可按指示牌进入候车区。" * 4, None),
+    ("Security check", "Please complete the CAPTCHA to continue.", "captcha"),
+    ("访问提示", "请先完成人机验证。", "captcha"),
+    ("访问提示", "请输入验证码以继续。", "captcha"),
+])
+def test_page_read_distinguishes_mentions_from_blocking_captcha(monkeypatch, title, body, expected):
+    url = "https://example.org/rail"
+    html = f"<html><head><title>{title}</title></head><body><article><p>{body}</p></article></body></html>"
+    monkeypatch.setattr(read_mod, "_http_get", lambda *a, **kw: (200, url, "text/html", html.encode()))
+    reader = read_mod.HttpStaticReader(timeout_sec=2, max_bytes=10000, max_redirects=1, user_agent="test")
+    observation = _open(inputs={"url": url}, ctx=RuntimeContext(extras={"web_page_reader": reader}))
+    assert observation.ok and observation.result["restriction"] == expected
+    assert observation.diagnostics["body_status"] == ("unavailable" if expected else "delivered")
+
+
+def test_captcha_title_with_challenge_control_is_a_restriction():
+    assert read_mod._detect_restriction(status=200, title="CAPTCHA", text="One more step",
+                                        html='<form><input name="captcha"></form>') == "captcha"
+
+
+@pytest.mark.parametrize("aside", [
+    "Please log in to leave a comment.", "请先登录后发表评论。", "Become a subscriber to receive our newsletter.",
+    "Subscribe to read the rest of the comments.",
+])
+def test_public_article_with_optional_account_prompt_is_delivered(monkeypatch, aside):
+    url = "https://example.org/museum"
+    article = "Visitors can reach the museum from the station. " * 12
+    html = (f"<html><head><title>Museum guide</title></head><body><article><h1>Museum guide</h1>"
+            f"<p>{article}</p><aside>{aside}</aside></article></body></html>")
+    monkeypatch.setattr(read_mod, "_http_get", lambda *a, **kw: (200, url, "text/html", html.encode()))
+    reader = read_mod.HttpStaticReader(timeout_sec=2, max_bytes=10000, max_redirects=1, user_agent="test")
+    obs = _open(inputs={"url": url}, ctx=RuntimeContext(extras={"web_page_reader": reader}))
+    assert obs.ok and obs.result["restriction"] is None and obs.diagnostics["body_status"] == "delivered"
+    assert "try_alternate_html" != obs.diagnostics.get("next_action")
+
+
+@pytest.mark.parametrize("notice", [
+    "<aside><noscript>Please enable JavaScript to use the interactive map.</noscript></aside>",
+    "<p>Please enable JavaScript to use the interactive map.</p>",
+])
+def test_static_article_delivers_body_with_optional_js_widget(monkeypatch, notice):
+    url = "https://example.org/harbour"
+    article = ("The museum displays the original clock in the east gallery. "
+               "Visitors reach the entrance by the public footpath along the harbour.")
+    html = (f'<html><head><title>Harbour museum</title></head><body><main id="app">'
+            f'<article><p>{article}</p>{notice}</article></main></body></html>')
+    monkeypatch.setattr(read_mod, "_http_get", lambda *a, **kw: (200, url, "text/html", html.encode()))
+    reader = read_mod.HttpStaticReader(timeout_sec=2, max_bytes=10000, max_redirects=1, user_agent="test")
+    renderer = FakePageReader()
+    obs = _open(inputs={"url": url}, ctx=RuntimeContext(extras={"web_page_reader": reader}), js_reader=renderer)
+    assert obs.ok and obs.result["restriction"] is None
+    assert obs.diagnostics["body_status"] == "delivered" and article in obs.result["excerpts"][0]["text"]
+    assert "next_action" not in obs.diagnostics and not renderer.calls
+
+
+def test_real_js_prompt_still_requires_rendering():
+    assert read_mod._needs_js("Please enable JavaScript to run the application on this device "
+                              "using the latest version of your browser.")
+    teaser = "The harbour museum opened its new exhibit this week, featuring clocks from the old railway station."
+    assert read_mod._needs_js(teaser + "\nPlease enable JavaScript to read the rest of this article.")
+
+
+@pytest.mark.parametrize("notice", [
+    "We're sorry but Visitor Centre doesn't work properly without JavaScript enabled. Please enable it to continue.",
+    "This site requires JavaScript to work. Please turn on JavaScript in your browser to continue.",
+])
+@pytest.mark.parametrize("render", [False, True])
+def test_application_shell_is_not_delivered_as_the_article(monkeypatch, notice, render):
+    url = "https://example.org/visitor"
+    html = f'<html><title>Visitor Centre</title><body><div id="app"></div><noscript>{notice}</noscript></body></html>'
+    monkeypatch.setattr(read_mod, "_http_get", lambda *a, **kw: (200, url, "text/html", html.encode()))
+    monkeypatch.setenv("WEB_PAGE_READ_JS_ENGINE", "off")
+    reader = read_mod.HttpStaticReader(timeout_sec=2, max_bytes=10000, max_redirects=1, user_agent="test")
+    address = "The entrance is at 14 Harbour Lane."
+    renderer = FakePageReader(_sample_page(url=url, text=address)) if render else None
+    obs = _open(inputs={"url": url}, ctx=RuntimeContext(extras={"web_page_reader": reader}), js_reader=renderer)
+    if render:
+        assert len(renderer.calls) == 1 and obs.diagnostics["body_status"] == "delivered"
+        assert address in obs.result["excerpts"][0]["text"] and notice not in obs.result["excerpts"][0]["text"]
+    else:
+        assert obs.result["restriction"] == "js_required" and obs.diagnostics["body_status"] == "unavailable"
+    assert not read_mod._needs_js(address + "\n" + notice)
+
+
+@pytest.mark.parametrize("address", ["The visitor entrance is at 14 Harbour Lane.", "入口在港湾路14号。"])
+def test_short_static_address_delivered_without_browser(monkeypatch, address):
+    url = "https://example.org/entrance"
+    html = f"<html><head><title>Visitor entrance</title></head><body><article><p>{address}</p></article></body></html>"
+    monkeypatch.setattr(read_mod, "_http_get", lambda *a, **kw: (200, url, "text/html; charset=utf-8", html.encode()))
+    reader = read_mod.HttpStaticReader(timeout_sec=2, max_bytes=10000, max_redirects=1, user_agent="test")
+    renderer = FakePageReader()
+    obs = _open(inputs={"url": url}, ctx=RuntimeContext(extras={"web_page_reader":reader}), js_reader=renderer)
+    assert not renderer.calls and obs.ok and obs.result["restriction"] is None
+    assert obs.diagnostics["body_status"] == "delivered" and address in obs.result["excerpts"][0]["text"]
+
+
+@pytest.mark.parametrize("body", ["", "Loading...", "页面加载中…", "Visitor entrance\nPlease enable JavaScript"])
+def test_empty_or_loading_only_body_needs_js(body):
+    assert read_mod._needs_js(body, title="Visitor entrance")
+
+
+@pytest.mark.parametrize(("prompt", "kind"), [
+    ("Please log in to view the full article.", "login"),
+    ("Subscribe to continue reading.", "paywall"), ("订阅后阅读全文。", "paywall"),
+    ("Subscribe to read the rest of this article.", "paywall"),
+    ("Please log in to view the remainder of this story.", "login"), ("订阅后查看剩余内容。", "paywall"),
+])
+def test_explicit_article_access_prompt_after_teaser_is_reported(prompt, kind):
+    text = "Museum opening details.\n" + prompt
+    assert read_mod._detect_restriction(status=200, title="News", text=text, html="") == kind
+
+
 @pytest.mark.parametrize("outcome", ["delivered", "restricted", "redirect_to_origin"])
 def test_one_independent_search_result_can_follow_a_failed_primary_read(outcome):
     original = "https://news.example.com/bridge"
@@ -216,14 +333,19 @@ def test_wikipedia_mobile_edition_cannot_serve_as_an_independent_source():
     assert [req.url for req in reader.calls] == [origin, redirector]
 
 
-def test_explicit_url_wins_over_result_id() -> None:
+@pytest.mark.parametrize(("handle", "registered_url", "expected_id"), [
+    ("ws_1", "https://news.example.com/bridge", None),
+    ("ws_1", "https://wiki.example.com/bridge", "ws_1"),
+    ("ws_unknown", "https://wiki.example.com/bridge", None),
+])
+def test_explicit_url_only_cites_a_matching_result(handle, registered_url, expected_id) -> None:
     reader = FakePageReader(
         _sample_page(url="https://wiki.example.com/bridge"),
     )
     observation = _open(
         inputs={
             "url": "https://wiki.example.com/bridge",
-            "result_id": "ws_1",
+            "result_id": handle,
         },
         reader=reader,
         ctx=RuntimeContext(
@@ -231,7 +353,7 @@ def test_explicit_url_wins_over_result_id() -> None:
                 "results": [
                     {
                         "result_id": "ws_1",
-                        "url": "https://news.example.com/bridge",
+                        "url": registered_url,
                     }
                 ]
             }
@@ -240,7 +362,7 @@ def test_explicit_url_wins_over_result_id() -> None:
     assert observation.ok is True
     assert reader.calls[0].url == "https://wiki.example.com/bridge"
     assert observation.result is not None
-    assert observation.result["applied"]["result_id"] == "ws_1"
+    assert observation.result["applied"].get("result_id") == expected_id
 
 
 def test_missing_url_and_result_id_is_missing_input() -> None:
@@ -508,6 +630,26 @@ def test_playwright_route_blocks_private_subrequests(monkeypatch: Any) -> None:
     inline = _Route()
     read_mod._guard_playwright_route(inline, _Request("data:text/plain,ok"))
     assert inline.action == ("continue", None)
+
+
+@pytest.mark.parametrize(("mark", "encoding", "content_type"), [
+    (codecs.BOM_UTF16_LE, "utf-16-le", "text/html"),
+    (codecs.BOM_UTF16_BE, "utf-16-be", ""),
+    (codecs.BOM_UTF8, "utf-8", "text/html; charset=iso-8859-1"),
+    (codecs.BOM_UTF32_LE, "utf-32-le", "text/html"),
+])
+def test_static_reader_honours_html_byte_order_mark(monkeypatch, mark, encoding, content_type):
+    title = "西湖石桥介绍"
+    text = "石拱桥连接了两侧的步道。" * 12
+    html = f"<html><head><title>{title}</title></head><body><article><p>{text}</p></article></body></html>"
+    monkeypatch.setattr(read_mod, "_http_get", lambda url, **kwargs: (
+        200, url, content_type, mark + html.encode(encoding),
+    ))
+    reader = read_mod.HttpStaticReader(timeout_sec=1, max_bytes=100000, max_redirects=1, user_agent="test")
+    obs = _open(ctx=RuntimeContext(extras={"web_page_reader": reader}))
+    assert obs.ok, obs.error
+    assert obs.result["title"] == title
+    assert any(text in excerpt["text"] for excerpt in obs.result["excerpts"])
 
 
 def test_http_reader_extracts_article_and_strips_html(monkeypatch: Any) -> None:

@@ -349,6 +349,19 @@ def test_curvature_blocks_long_flat_path(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "曲率" in joined
 
 
+@pytest.mark.parametrize(("rows", "dy"), [(50, .0001), (5, .002)])
+def test_sightline_samples_narrow_ridge_across_rectangular_cells(rows, dy) -> None:
+    values = np.zeros((rows, 60))
+    values[:, 2] = 100
+    observation = _sightline(inputs={
+        "observer": {"lon": .00005, "lat": .0025, "height_m": 20},
+        "target": {"lon": .005, "lat": .0025, "height_m": 20},
+        "terrain": {"values": values, "transform": [.0001, 0, 0, 0, -dy, rows * dy]},
+    })
+    assert observation.ok and not observation.result["visible"]
+    assert observation.result["first_obstruction"]["terrain_m"] > 20
+
+
 def test_geotiff_path_roundtrip(tmp_path: Any) -> None:
     rasterio = pytest.importorskip("rasterio")
     from rasterio.transform import from_bounds
@@ -379,6 +392,82 @@ def test_geotiff_path_roundtrip(tmp_path: Any) -> None:
     assert observation.result is not None
     assert observation.result["visible"] is True
     assert observation.result["applied"]["terrain_source"] == "geotiff"
+
+
+def test_sightline_normalizes_projected_endpoints_and_waypoints():
+    from pyproj import Transformer
+
+    project = Transformer.from_crs(4326, 3857, always_xy=True)
+    terrain = _grid(_flat_values())
+    mid = [(_OBS["lon"] + _TGT["lon"]) / 2, _OBS["lat"]]
+    projected = _sightline(inputs={
+        "observer": {"location": project.transform(_OBS["lon"], _OBS["lat"]), "crs": "EPSG:3857"},
+        "target": {"type": "Point", "coordinates": project.transform(_TGT["lon"], _TGT["lat"]), "crs": "EPSG:3857"},
+        "through_points": {"type": "MultiPoint", "coordinates": [project.transform(*mid)], "crs": "EPSG:3857"},
+        "terrain": terrain,
+    })
+    geographic = _sightline(inputs={"observer": _OBS, "target": _TGT, "through_points": [mid], "terrain": terrain})
+    assert projected.ok and geographic.ok
+    assert projected.result["crs"] == "wgs84"
+    assert projected.result["distance_m"] == pytest.approx(geographic.result["distance_m"])
+    assert projected.result["visible"] == geographic.result["visible"]
+
+
+def test_sightline_rejects_unrecognized_point_crs():
+    observation = _sightline(inputs={"observer": {**_OBS, "crs": "EPSG:999999"},
+                                    "target": _TGT, "terrain": _grid(_flat_values())})
+    assert not observation.ok and observation.error_code == "invalid_input"
+
+
+def test_explicit_terrain_file_wins_after_loading_another_dem(tmp_path: Path) -> None:
+    ctx = RuntimeContext(extras={"artifact_dir": str(tmp_path)})
+    endpoints = {"observer": _OBS, "target": _TGT}
+
+    def load_terrain(values):
+        result = execute("terrain_analysis", "terrain", purpose="加载高程网格", ctx=ctx,
+                         inputs={"area": [_WEST, _SOUTH, _EAST, _NORTH], "metrics": ["elevation"],
+                                 "terrain": _grid(values)})
+        assert result.ok
+        return result.result["terrain_ref"]
+
+    ridge = load_terrain(_ridge_values())
+    assert _sightline(inputs={**endpoints, "terrain": ridge}, ctx=ctx).result["visible"] is False
+    flat = load_terrain(_flat_values())
+    assert flat != ridge
+    assert _sightline(inputs=endpoints, ctx=ctx).result["visible"] is True
+    assert _sightline(inputs={**endpoints, "terrain": {"terrain_ref": ridge}}, ctx=ctx).result["visible"] is False
+    missing = _sightline(inputs={**endpoints, "terrain": str(tmp_path / "missing.tif")}, ctx=ctx)
+    assert not missing.ok and missing.error_code == "engine_unavailable"
+
+
+@pytest.mark.parametrize("file_crs,grid_crs", [
+    ("EPSG:3857", "EPSG:3857"),
+    ("EPSG:32633", "+proj=utm +zone=33 +datum=WGS84 +units=m +type=crs"),
+])
+def test_projected_inline_grid_and_file_produce_same_profile(tmp_path: Path, file_crs: str, grid_crs: str) -> None:
+    rasterio = pytest.importorskip("rasterio")
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+
+    west, north = Transformer.from_crs(4326, file_crs, always_xy=True).transform(13.4, 52.5)
+    transform = from_origin(west, north, 10, 10)
+    values = np.zeros((20, 20), dtype="float32")
+    values[:, 8:10] = 150
+    path = tmp_path / "ridge.tif"
+    with rasterio.open(path, "w", driver="GTiff", width=20, height=20, count=1, dtype="float32",
+                       crs=file_crs, transform=transform) as dst:
+        dst.write(values, 1)
+    to_geo = Transformer.from_crs(file_crs, 4326, always_xy=True)
+    observer = to_geo.transform(west + 35, north - 65)
+    target = to_geo.transform(west + 135, north - 65)
+    endpoints = {"observer": observer, "target": target}
+    grid = {"values": values.tolist(), "transform": list(transform)[:6], "crs": grid_crs}
+    inline = _sightline(inputs={**endpoints, "terrain": grid})
+    file = _sightline(inputs={**endpoints, "terrain": str(path)})
+    assert inline.ok and file.ok
+    assert inline.result["visible"] is False
+    assert inline.result["profile"] == file.result["profile"]
+    assert inline.result["first_obstruction"] == file.result["first_obstruction"]
 
 
 def test_terrain_analysis_artifact_chains_into_visibility(tmp_path: Any) -> None:

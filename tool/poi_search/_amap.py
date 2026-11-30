@@ -360,9 +360,19 @@ def _run(
         if provider_hint != "auto" and provider_hint not in _PROVIDERS:
             raise SearchInputError("provider 必须为 auto、amap 或 overpass", "invalid_provider")
         requested_top_k = _parse_top_k(inputs.get("top_k"))
-        previous = _previous_results(ctx)
+        categories = _parse_categories(inputs.get("categories"))
+        radius_m, radius_error = _parse_radius_m(inputs.get("radius_m"))
+        if radius_error is not None:
+            raise radius_error
+        source = None
         if operation == "browse":
             filters = _parse_filters(inputs.get("filters"))
+            previous_result = _previous_poi_result(ctx)
+            scope = {"area": area.applied, "country_code": country_code, "radius_m": radius_m,
+                     "categories": categories or None, "provider": None if provider_hint == "auto" else provider_hint}
+            if ctx is not None and previous_result is not None and area.unsupported is None:
+                source = _browse_source(ctx, previous_result, scope)
+            previous = previous_result["results"] if source is not None else []
             detail_ids = _detail_ids(filters, previous)
         else:
             filters = {}
@@ -397,6 +407,7 @@ def _run(
             )
             payload = provider.search(request)
             hits = _normalize_results(payload, provider_name=_provider_name(provider))
+            detail_area = area.applied if area.applied is not None else area.unsupported
             return _ok(
                 operation,
                 hits[:top_k],
@@ -404,20 +415,25 @@ def _run(
                 mode=_MODE_DETAIL,
                 query=query,
                 categories="",
-                area=area,
+                area=ParsedArea(),  # An ID lookup selects a record without a spatial filter.
                 radius_m=None,
                 top_k=top_k,
                 extra_applied={"poi_ids": detail_ids},
-                unsupported=_unsupported(area, None, has_coords=True),
+                unsupported={"area": detail_area} if detail_area is not None else {},
             )
 
         # 已有候选时只做本地分页/筛选，不模拟拖动地图，也不重新打搜索。
-        if operation == "browse" and previous:
-            page_hits = _local_browse(previous, query=query, filters=filters, top_k=requested_top_k)
+        if operation == "browse" and source is not None:
+            source_applied = source.get("applied") or {}
+            if source_applied.get("search_mode") == _MODE_LOCAL:
+                raise SearchInputError("缺少原始 POI 候选列表，请重新执行 poi_search 后翻页", "missing_source")
+            page_hits = _local_browse(source["results"], query=query, filters=filters, top_k=requested_top_k)
             extra: dict[str, Any] = {"source": "previous_results"}
+            if source_applied.get("area") is not None:
+                extra["area"] = source_applied["area"]
             if filters:
                 extra["filters"] = dict(filters)
-            return _ok(
+            page = _ok(
                 operation,
                 page_hits,
                 provider_name="previous_results",
@@ -430,11 +446,12 @@ def _run(
                 extra_applied=extra,
                 unsupported=_unsupported(area, None, has_coords=_has_coords(area)),
             )
-
-        categories = _parse_categories(inputs.get("categories"))
-        radius_m, radius_error = _parse_radius_m(inputs.get("radius_m"))
-        if radius_error is not None:
-            raise radius_error
+            ctx.extras["_poi_browse_page"] = {"page": page.result, "source": source}
+            return page
+        if operation == "browse" and filters and (
+            _browse_skip(filters, requested_top_k) or set(filters) - {"page", "offset"}
+        ):
+            raise SearchInputError("请先在目标范围执行 poi_search，再对返回的候选分页或筛选", "missing_source")
         if operation == "poi_search":
             if not query and not categories and area.text is None and not _has_coords(area):
                 if area.unsupported is not None:
@@ -478,6 +495,8 @@ def _run(
                 selected = _PROVIDER_OVERPASS
         hits = _normalize_results(payload, provider_name=provider_name)
         applied = _request_applied(request)
+        if country_code:
+            applied["country_code"] = country_code
         if provider_name == _PROVIDER_OVERPASS and isinstance(payload.get("applied"), dict):
             applied.update(payload["applied"])
         observation = _ok(
@@ -744,19 +763,37 @@ def _is_truthy(raw: Any) -> bool:
         return raw.strip().lower() in {"1", "true", "yes", "on", "all"}
     return False
 
-def _previous_results(ctx: RuntimeContext | None) -> list[dict[str, Any]]:
+def _previous_poi_result(ctx: RuntimeContext | None) -> dict[str, Any] | None:
     if ctx is None or not isinstance(ctx.previous_tool_result, dict):
-        return []
+        return None
     raw = ctx.previous_tool_result
+    if isinstance(raw.get("result"), dict):
+        raw = raw["result"]
     rows = raw.get("results")
-    if isinstance(rows, list):
-        return [item for item in rows if isinstance(item, dict)]
-    nested = raw.get("result")
-    if isinstance(nested, dict):
-        inner = nested.get("results")
-        if isinstance(inner, list):
-            return [item for item in inner if isinstance(item, dict)]
-    return []
+    if not isinstance(rows, list):
+        return None
+    if raw.get("operation") in {"poi_search", "browse"}:
+        return raw
+    # Older POI receipts lack the operation field but retain provider-specific IDs.
+    if "operation" not in raw and rows and all(
+        isinstance(row, dict) and row.get("provider_id") and row.get("source") in {"amap", "overpass", "google"}
+        for row in rows
+    ):
+        return raw
+    return None
+
+def _browse_source(ctx: RuntimeContext, previous: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any] | None:
+    # A visible page governs expand; pagination always runs over the full original candidate set.
+    cached = ctx.extras.get("_poi_browse_page")
+    source = cached["source"] if cached and cached["page"] == previous else previous
+    applied = source.get("applied") or {}
+    if any(value is not None and value != applied.get(key) for key, value in scope.items()):
+        return None
+    return source
+
+def _previous_results(ctx: RuntimeContext | None) -> list[dict[str, Any]]:
+    source = _previous_poi_result(ctx)
+    return source["results"] if source is not None else []
 
 def _parse_query(raw: Any) -> str:
     return _join_str_or_list(raw, joiner="|", error_code="invalid_query", field="query")

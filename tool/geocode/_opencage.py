@@ -72,6 +72,11 @@ class OpenCageGeocodeProvider(OpenCageGeocode):
             if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 continue
             hit = {"formatted_address": address, "location": wgs84_location(lon, lat)}
+            bounds = item.get("bounds")
+            if isinstance(bounds, dict):
+                sw, ne = bounds.get("southwest"), bounds.get("northeast")
+                if isinstance(sw, dict) and isinstance(ne, dict):
+                    hit["bbox"] = [sw.get("lng"), sw.get("lat"), ne.get("lng"), ne.get("lat")]
             components = item.get("components")
             if isinstance(components, dict) and (match_level := _optional_str(components.get("_type"))):
                 hit["match_level"] = match_level

@@ -11,20 +11,29 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.client import HTTPException, IncompleteRead
 from io import BytesIO
 from struct import error as StructError
 from typing import Any, Callable, Protocol, TypeVar, runtime_checkable
+from uuid import uuid4
 
 from PIL import Image
+from pyproj import CRS, Transformer
+from pyproj.exceptions import ProjError
+from shapely.errors import ShapelyError
+from shapely.geometry import Point, Polygon, shape
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import transform as transform_geometry
 
 from tool._call_control import CallControl, current_call
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
+from tool._local_geometry import local_projector, projection_center, unwrap_longitudes
 from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.image_store import put_image
+from tool.runtime.result_store import store_result
 
 _PROVIDER_WMS = "wms"
 _PROVIDER_TERRESTRIS = "terrestris"
@@ -49,7 +58,7 @@ _DEFAULT_HEIGHT = 600
 _PLACE_NAME_RADIUS_M = 10_000
 _DEFAULT_MAX_FEATURES = 200
 _DEFAULT_UA = "geoagent-dataset/1.0 (map_layer_query; local)"
-_METERS_PER_DEG_LAT = 111_320.0
+_MIN_EARTH_CURVATURE_RADIUS_M = 6_335_439.0
 _VECTOR_LAYERS = frozenset({"hydrology", "administrative", "roads"})
 _HISTORICAL_LAYER = "historical_map"
 _LAYER_ALIASES: dict[str, str] = {
@@ -150,6 +159,12 @@ class BBox:
     east: float
     north: float
 
+    def parts(self) -> tuple[BBox, ...]:
+        if self.west <= self.east:
+            return (self,)
+        return tuple(BBox(w, self.south, e, self.north)
+                     for w, e in ((self.west, 180.), (-180., self.east)) if w < e)
+
 @dataclass(frozen=True)
 class ParsedArea:
     """解析后的查询范围。"""
@@ -174,13 +189,26 @@ class LayerRequest:
     width: int = _DEFAULT_WIDTH
     height: int = _DEFAULT_HEIGHT
     max_features: int = _DEFAULT_MAX_FEATURES
+    area: ParsedArea | None = None
+
+@dataclass(frozen=True)
+class TimeDimension:
+    nearest: bool
+    values: frozenset[str]
+
+    def data_date(self, requested: str) -> str | None:
+        if requested.lower() == "current" or "/" in requested or "," in requested:
+            return None
+        if self.nearest and requested not in self.values:
+            return None
+        return requested
 
 @dataclass
 class Capabilities:
     """WMS GetCapabilities 解析结果。"""
 
     layers: dict[str, str] = field(default_factory=dict)
-    timed: set[str] = field(default_factory=set)
+    timed: dict[str, TimeDimension] = field(default_factory=dict)
 
 @dataclass
 class _OgcLoad:
@@ -248,20 +276,20 @@ class OgcWmsProvider:
             )
         state = _OgcLoad(time.monotonic() + self._timeout_sec)
         mapping = self._resolve_mapping(request.layers, state)
-        unused_time = bool(
-            request.time_range
-            and any(not self._layer_has_time(wms_name, state) for wms_name in mapping.values())
-        )
         layers_out: list[dict[str, Any]] = []
         for semantic, wms_name in mapping.items():
-            image = self._get_map(wms_name, request, state, semantic, apply_time=not unused_time)
+            dimension = None
+            if request.time_range and self._supports_time:
+                dimension = self._capabilities_catalog(state).timed.get(wms_name)
+            image = self._get_map(wms_name, request, state, semantic, apply_time=dimension is not None)
             layers_out.append(
                 {
                     "name": semantic,
                     "provider_layer": wms_name,
                     "representation": "image",
                     "image": image,
-                    "data_date": request.time_range if request.time_range and not unused_time else None,
+                    "data_date": dimension.data_date(request.time_range) if dimension is not None else None,
+                    "requested_time": request.time_range if dimension is not None else None,
                     "crs": request.crs,
                 }
             )
@@ -273,22 +301,31 @@ class OgcWmsProvider:
                         "provider_layer": self._wfs_layer_name(semantic, wms_name),
                         "representation": "vector",
                         "features": features,
-                        "crs": request.crs,
-                        "data_date": request.time_range if request.time_range and not unused_time else None,
+                        "crs": _DEFAULT_CRS,
+                        "data_date": None,  # This GetFeature request has no temporal filter.
                     }
                 )
         payload: dict[str, Any] = {
             "layers": layers_out,
-            "bbox": _bbox_applied(request.bbox, request.crs),
+            "bbox": _bbox_applied(request.bbox, _DEFAULT_CRS),
             "crs": request.crs,
             "wms_version": self._wms_version,
             "layer_mapping": mapping,
             "width": request.width,
             "height": request.height,
-            "time": None if unused_time else request.time_range,
         }
-        if unused_time and request.time_range:
-            payload["unsupported_time"] = request.time_range
+        if request.time_range:
+            unsupported = [row for row in layers_out if not row.get("requested_time")]
+            if all(row["data_date"] is not None for row in layers_out):
+                payload["time"] = request.time_range
+            if any(row.get("requested_time") and row["data_date"] is None for row in layers_out):
+                payload["requested_time"] = request.time_range
+            if len(unsupported) == len(layers_out):
+                payload["unsupported_time"] = request.time_range
+            elif unsupported:
+                payload["unsupported_time_layers"] = [
+                    {"name": row["name"], "representation": row["representation"]} for row in unsupported
+                ]
         if state.recovered:
             diagnostics = state.recovered[-1].copy()
             diagnostics.pop("error_code")
@@ -350,16 +387,26 @@ class OgcWmsProvider:
         self._capabilities = caps
         return caps
 
-    def _layer_has_time(self, wms_name: str, state: _OgcLoad) -> bool:
-        if not self._supports_time:
-            return False
-        if self._layer_mapping and self._capabilities is None:
-            return True
-        return wms_name in self._capabilities_catalog(state).timed
-
     def _get_map(self, wms_name: str, request: LayerRequest, state: _OgcLoad,
                  semantic: str, *, apply_time: bool) -> Image.Image:
         assert request.bbox is not None
+        if request.bbox.west > request.bbox.east:
+            pieces = request.bbox.parts()
+            if not pieces or request.width < len(pieces):
+                raise LayerInputError("跨日界线图层范围或图像宽度无效", "invalid_area")
+            if request.crs.upper() not in {"EPSG:4326", "OGC:CRS84", "CRS:84", "EPSG:3857"}:
+                raise LayerInputError("当前投影不支持拼接跨日界线的地图", "unsupported_crs")
+            span = sum(part.east - part.west for part in pieces)
+            image = Image.new("RGBA", (request.width, request.height))
+            x = 0
+            for idx, part in enumerate(pieces):
+                width = request.width - x if idx + 1 == len(pieces) else max(1, min(
+                    request.width - 1, round(request.width * (part.east - part.west) / span)))
+                tile = self._get_map(wms_name, replace(request, bbox=part, width=width), state, semantic,
+                                     apply_time=apply_time)
+                image.paste(tile.convert("RGBA"), (x, 0))
+                x += width
+            return image
         params: dict[str, str] = {
             "SERVICE": "WMS",
             "REQUEST": "GetMap",
@@ -378,19 +425,21 @@ class OgcWmsProvider:
             params["SRS"] = request.crs
         if apply_time and request.time_range:
             params["TIME"] = request.time_range
-        return self._http(self._wms_endpoint, params, state, "get_map", _decode_map, semantic)
+        return self._http(self._wms_endpoint, params, state, "get_map",
+                          lambda raw: _decode_map(raw, (request.width, request.height)), semantic)
 
     def _get_feature(self, wms_name: str, request: LayerRequest, state: _OgcLoad, semantic: str) -> dict[str, Any]:
         assert self._wfs_endpoint is not None
         assert request.bbox is not None
-        type_name = wms_name
+        type_name = self._wfs_layer_name(semantic, wms_name)
         bbox = request.bbox
         params: dict[str, str] = {
             "SERVICE": "WFS",
             "REQUEST": "GetFeature",
             "VERSION": self._wfs_version,
             "OUTPUTFORMAT": "application/json",
-            "BBOX": f"{bbox.west},{bbox.south},{bbox.east},{bbox.north},{request.crs}",
+            "BBOX": f"{bbox.west},{bbox.south},{bbox.east},{bbox.north},{_DEFAULT_CRS}",
+            "SRSNAME": _DEFAULT_CRS,
         }
         if self._wfs_version.startswith("2"):
             params["TYPENAMES"] = type_name
@@ -398,7 +447,72 @@ class OgcWmsProvider:
         else:
             params["TYPENAME"] = type_name
             params["MAXFEATURES"] = str(request.max_features)
-        return self._http(self._wfs_endpoint, params, state, "get_feature", _decode_features, semantic)
+        matches = _wfs_area_predicate(request.area)
+        parts = bbox.parts()
+        kept: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for part in parts:
+            params["BBOX"] = f"{part.west},{part.south},{part.east},{part.north},{_DEFAULT_CRS}"
+            single_page = self._collect_wfs_page_matches(params, state, semantic, matches, request.max_features,
+                                                         kept, seen if len(parts) > 1 else None)
+            if matches is None and len(parts) == 1 and single_page is not None:
+                return single_page
+            if len(kept) == request.max_features:
+                break
+        return {"type": "FeatureCollection", "features": kept}
+
+    def _collect_wfs_page_matches(self, params: dict[str, str], state: _OgcLoad, semantic: str,
+                                  matches: Callable[[BaseGeometry], bool] | None, limit: int,
+                                  kept: list[dict[str, Any]], seen: set[str] | None) -> dict[str, Any] | None:
+        assert self._wfs_endpoint
+        offset = 0
+        previous = None
+        page_params = params
+        requested = set()
+        while len(kept) < limit:
+            position = tuple(sorted(page_params.items()))
+            if position in requested:
+                raise EngineUnavailableError("WFS 返回循环分页链接", "invalid_response",
+                                             diagnostics={"stage": "get_feature", "layer": semantic})
+            requested.add(position)
+            page = self._http(self._wfs_endpoint, page_params, state, "get_feature", _decode_features, semantic)
+            rows = page["features"]
+            if rows and rows == previous:
+                raise EngineUnavailableError("WFS 分页重复，无法确认查询范围内的要素", "invalid_response",
+                                             diagnostics={"stage": "get_feature", "layer": semantic})
+            previous = rows
+            try:
+                for row in rows:
+                    if matches and (row.get("geometry") is None or not matches(shape(row["geometry"]))):
+                        continue
+                    if seen is not None:
+                        key = json.dumps(row.get("id") if row.get("id") is not None else row, sort_keys=True)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    kept.append(row)
+                    if len(kept) == limit:
+                        break
+            except (ValueError, KeyError, TypeError, AttributeError, ShapelyError, ProjError) as exc:
+                raise EngineUnavailableError("WFS 返回的几何无法用于范围筛选", "invalid_response",
+                                             diagnostics={"stage": "get_feature", "layer": semantic}) from exc
+            if len(kept) == limit:
+                break
+            offset += len(rows)
+            link = _wfs_next_href(page)
+            if link:
+                page_params = _wfs_link_params(self._wfs_endpoint, params, link, semantic)
+                continue
+            if not rows:
+                break
+            total = str(page.get("numberMatched", page.get("totalFeatures", "")))
+            if total.isdigit():
+                if offset >= int(total):
+                    break
+            elif len(rows) < limit and not page.get("next"):
+                break
+            page_params = {**params, "STARTINDEX": str(offset)}
+        return page if len(requested) == 1 else None
 
     def _wfs_layer_name(self, semantic: str, wms_name: str) -> str:
         return self._wfs_mapping.get(semantic) or wms_name
@@ -498,7 +612,7 @@ def _read_ogc_response(response: Any, remaining: Callable[[], float]) -> bytes:
     return bytes(body)
 
 
-def _decode_map(raw: bytes) -> Image.Image:
+def _decode_map(raw: bytes, expected_size: tuple[int, int]) -> Image.Image:
     if _looks_like_xml(raw):
         _parse_ogc_xml(raw, "WMS GetMap")
     signature = b"\x89PNG\r\n\x1a\n"
@@ -521,10 +635,45 @@ def _decode_map(raw: bytes) -> Image.Image:
         raise IncompleteRead(b"")
     try:
         image = Image.open(BytesIO(raw))
+        if image.size != expected_size:
+            raise EngineUnavailableError(f"WMS 图像尺寸 {image.size} 与请求 {expected_size} 不一致", "invalid_response")
         image.load()
         return image
     except (OSError, SyntaxError, ValueError, StructError, Image.DecompressionBombError):
         raise EngineUnavailableError("WMS GetMap 回执的 PNG 图像无法解码", "invalid_response") from None
+
+
+def _wfs_next_href(page: dict[str, Any]) -> str | None:
+    link = page.get("next")
+    if isinstance(link, dict):
+        link = link.get("href")
+    if isinstance(link, str) and link:
+        return link
+    links = page.get("links")
+    if isinstance(links, list):
+        for item in links:
+            if isinstance(item, dict) and item.get("rel") == "next" and isinstance(item.get("href"), str):
+                return item["href"]
+    return None
+
+
+def _wfs_link_params(endpoint: str, params: dict[str, str], link: str, semantic: str) -> dict[str, str]:
+    # Read continuation parameters only. Keep the endpoint, credentials, query area and layer of this call.
+    try:
+        target = urllib.parse.urlsplit(urllib.parse.urljoin(endpoint, link))
+        base = urllib.parse.urlsplit(endpoint)
+        if (target.scheme, target.netloc.lower(), target.path) != (base.scheme, base.netloc.lower(), base.path):
+            raise ValueError
+        fixed = {key.lower() for key in params}
+        fixed.update(key.lower() for key, _ in urllib.parse.parse_qsl(base.query))
+        continuation = {("STARTINDEX" if key.lower() == "startindex" else key): value
+                        for key, value in urllib.parse.parse_qsl(target.query) if key.lower() not in fixed}
+        if not continuation:
+            raise ValueError
+    except ValueError:
+        raise EngineUnavailableError("WFS 下一页链接缺少可用的本端点分页参数", "invalid_response",
+                                     diagnostics={"stage": "get_feature", "layer": semantic}) from None
+    return {**params, **continuation}
 
 
 def _decode_features(raw: bytes) -> dict[str, Any]:
@@ -534,8 +683,11 @@ def _decode_features(raw: bytes) -> dict[str, Any]:
         payload = json.loads(raw.decode("utf-8"))
     except ValueError:
         raise EngineUnavailableError("WFS GetFeature 回执不是 JSON", "invalid_response") from None
-    if not isinstance(payload, dict):
-        raise EngineUnavailableError("WFS GetFeature 回执不是 JSON 对象", "invalid_response")
+    if (not isinstance(payload, dict) or payload.get("type") != "FeatureCollection"
+            or not isinstance(payload.get("features"), list)):
+        raise EngineUnavailableError("WFS GetFeature 未返回 GeoJSON FeatureCollection", "invalid_response")
+    if any(not isinstance(row, dict) or row.get("type") != "Feature" for row in payload["features"]):
+        raise EngineUnavailableError("WFS GetFeature 包含无效 GeoJSON 要素", "invalid_response")
     return payload
 
 def map_layer_timeout_sec() -> float:
@@ -624,6 +776,7 @@ def execute_load_layer(
             width=width,
             height=height,
             max_features=max_features,
+            area=area,
         )
         payload = provider.load(request)
         if reason := control.stop_reason():
@@ -700,13 +853,15 @@ def _ok(
     time_value = payload.get("time")
     if time_value:
         applied["time"] = time_value
-    elif request.time_range:
-        applied["time"] = request.time_range
+    if payload.get("requested_time"):
+        applied["requested_time"] = payload["requested_time"]
     if area.applied is not None:
         applied["area"] = area.applied
     unsupported: dict[str, Any] = {}
     if payload.get("unsupported_time"):
         unsupported["time_range"] = payload.get("unsupported_time")
+    if payload.get("unsupported_time_layers"):
+        unsupported["time_range_layers"] = payload["unsupported_time_layers"]
     if area.unsupported is not None:
         unsupported["area"] = area.unsupported
     if unsupported:
@@ -751,6 +906,9 @@ def _normalize_layer(
         "data_date": item.get("data_date"),
     }
     if representation == "image":
+        if item.get("requested_time"):
+            row["requested_time"] = item["requested_time"]
+            row["data_date_status"] = "exact" if row["data_date"] is not None else "unconfirmed"
         row["usable_for_gis"] = False
         image_id, image_path = _store_layer_image(item, name=name, ctx=ctx)
         row["image_id"] = image_id
@@ -760,6 +918,16 @@ def _normalize_layer(
         row["features"] = features
         row["feature_count"] = int(item.get("feature_count") or count)
         row["usable_for_gis"] = True
+        if ctx is not None:
+            vector = {"representation": "vector", "crs": row["crs"], "features": features}
+            if ctx.result_store is None:
+                # The local executor also accepts a RuntimeContext without a persistent store.
+                result_id = f"map_vector_{uuid4().hex}"
+                ctx.extras[result_id] = vector
+            else:
+                result_id = store_result(vector, namespace="map_vector", ctx=ctx)
+            if result_id:
+                row["result_id"] = result_id
         return row, None, None
     if representation == "raster":
         row["usable_for_gis"] = True
@@ -982,7 +1150,7 @@ def _bbox_from_geocode_row(item: dict[str, Any]) -> BBox | None:
     west, south, east, north = values
     if west is None or south is None or east is None or north is None:
         return None
-    if west >= east or south >= north:
+    if west == east or south >= north:
         return None
     return BBox(west=west, south=south, east=east, north=north)
 
@@ -993,21 +1161,62 @@ def _bbox_from_area(area: ParsedArea) -> BBox | None:
     if area.polygon is not None:
         lons = [point[0] for point in area.polygon]
         lats = [point[1] for point in area.polygon]
-        return BBox(west=min(lons), south=min(lats), east=max(lons), north=max(lats))
+        west, east = min(lons), max(lons)
+        if east - west > 180:
+            polygon = Polygon(area.polygon)
+            center_lon, _ = projection_center(polygon, polygon)
+            lo, _, hi, _ = unwrap_longitudes(polygon, center_lon).bounds
+            west, east = _wrapped_lon(lo), _wrapped_lon(hi)
+        return BBox(west=west, south=min(lats), east=east, north=max(lats))
     if area.center is not None and area.radius_m is not None:
         return _bbox_from_center(area.center, area.radius_m)
     return None
 
+def _wfs_area_predicate(area: ParsedArea | None) -> Callable[[BaseGeometry], bool] | None:
+    if area is None:
+        return None
+    if area.polygon is not None:
+        polygon = Polygon(area.polygon)
+        wraps = polygon.bounds[2] - polygon.bounds[0] > 180
+        if wraps:
+            center_lon, _ = projection_center(polygon, polygon)
+            polygon = unwrap_longitudes(polygon, center_lon)
+        if not polygon.is_valid:
+            raise LayerInputError("查询多边形无效", "invalid_area")
+        if wraps:
+            return lambda geom: polygon.intersects(unwrap_longitudes(geom, center_lon))
+        return polygon.intersects
+    if area.center is None or area.radius_m is None:
+        return None
+    center = area.center
+    project = local_projector(center.lon, center.lat).transform
+    origin = Point(0, 0)
+    return lambda geom: transform_geometry(project, geom).distance(origin) <= area.radius_m
+
+
 def _bbox_from_center(center: GeoPoint, radius_m: int) -> BBox:
-    lat_delta = radius_m / _METERS_PER_DEG_LAT
-    cos_lat = math.cos(math.radians(center.lat))
-    lon_delta = radius_m / (_METERS_PER_DEG_LAT * max(abs(cos_lat), 1e-6))
+    # A spherical cap using the smallest WGS84 curvature radius encloses the
+    # ellipsoidal search circle, including near the poles.
+    angular = min(radius_m / _MIN_EARTH_CURVATURE_RADIUS_M, math.pi)
+    lat_delta = math.degrees(angular)
+    lon_delta = 180.0
+    if abs(center.lat) + lat_delta < 90:
+        lon_delta = math.degrees(math.asin(math.sin(angular) / math.cos(math.radians(center.lat))))
+    west, east = center.lon - lon_delta, center.lon + lon_delta
+    if lon_delta == 180.0:
+        west, east = -180.0, 180.0
+    else:
+        west, east = _wrapped_lon(west), _wrapped_lon(east)
     return BBox(
-        west=max(-180.0, center.lon - lon_delta),
+        west=west,
         south=max(-90.0, center.lat - lat_delta),
-        east=min(180.0, center.lon + lon_delta),
+        east=east,
         north=min(90.0, center.lat + lat_delta),
     )
+
+def _wrapped_lon(lon: float) -> float:
+    return lon if -180 <= lon <= 180 else (lon + 180) % 360 - 180
+
 
 def _center_from_mapping(raw: dict[str, Any]) -> GeoPoint | None:
     lat = _as_float(raw.get("lat", raw.get("latitude")))
@@ -1066,7 +1275,7 @@ def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
         if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
             return None
         points.append((lon, lat))
-    if len(points) < 2:
+    if len(set(points)) < 3:
         return None
     return tuple(points)
 
@@ -1223,7 +1432,22 @@ def _parse_capabilities(raw: bytes) -> Capabilities:
     if _local_tag(root.tag) not in {"WMS_Capabilities", "WMT_MS_Capabilities"}:
         raise EngineUnavailableError("WMS GetCapabilities 未返回服务目录", "invalid_response")
     caps = Capabilities()
-    for layer in root.iter():
+    pending: list[tuple[ET.Element, TimeDimension | None]] = [(root, None)]
+    while pending:
+        layer, inherited_time = pending.pop()
+        timed = inherited_time
+        if _local_tag(layer.tag) == "Layer":
+            definitions = [child for child in layer if _local_tag(child.tag) in {"Dimension", "Extent"}
+                           and child.get("name", "").lower() == "time"]
+            if definitions:
+                # WMS 1.1 can separate the Dimension declaration from its Extent.
+                attributes = {key: value for item in definitions for key, value in item.attrib.items()}
+                domain = next((item.text for item in reversed(definitions) if (item.text or "").strip()), "")
+                timed = TimeDimension(
+                    nearest=attributes.get("nearestValue", "0").lower() in {"1", "true"},
+                    values=frozenset(value.strip() for value in domain.split(",") if value.strip()),
+                )
+        pending.extend((child, timed) for child in reversed(list(layer)))
         if _local_tag(layer.tag) != "Layer":
             continue
         name_el = next((child for child in list(layer) if _local_tag(child.tag) == "Name"), None)
@@ -1238,11 +1462,8 @@ def _parse_capabilities(raw: bytes) -> Capabilities:
         caps.layers.setdefault(name, name)
         if title:
             caps.layers.setdefault(title.lower(), name)
-        for child in layer:
-            if _local_tag(child.tag) in {"Dimension", "Extent"}:
-                dim_name = (child.attrib.get("name") or "").lower()
-                if dim_name == "time":
-                    caps.timed.add(name)
+        if timed is not None:
+            caps.timed[name] = timed
     return caps
 
 def _local_tag(tag: str) -> str:
@@ -1251,12 +1472,23 @@ def _local_tag(tag: str) -> str:
     return tag
 
 def _wms_bbox(bbox: BBox, crs: str, version: str) -> str:
-    geographic = crs.upper() in {"EPSG:4326", "CRS:84"}
-    if version.startswith("1.3") and crs.upper() == "EPSG:4326":
-        return f"{bbox.south},{bbox.west},{bbox.north},{bbox.east}"
-    if geographic:
-        return f"{bbox.west},{bbox.south},{bbox.east},{bbox.north}"
-    return f"{bbox.west},{bbox.south},{bbox.east},{bbox.north}"
+    try:
+        target = CRS.from_user_input("OGC:CRS84" if crs.upper() == "CRS:84" else crs)
+        if len(target.axis_info) != 2 or not (target.is_projected or target.is_geographic):
+            raise LayerInputError("地图服务需要二维地理或投影坐标系", "unsupported_crs")
+        transform = Transformer.from_crs(_DEFAULT_CRS, target, always_xy=True)
+        west, south, east, north = transform.transform_bounds(
+            bbox.west, bbox.south, bbox.east, bbox.north, errcheck=True,
+        )
+    except (ProjError, ValueError) as exc:
+        raise LayerInputError("无法将查询范围转换为地图服务的坐标系", "unsupported_crs") from exc
+    if not all(math.isfinite(n) for n in (west, south, east, north)) or east <= west or north <= south:
+        raise LayerInputError("查询范围无法表示为目标坐标系的矩形", "invalid_area")
+    first_axis, second_axis = target.axis_info
+    north_first = (first_axis.direction in {"north", "south"} and second_axis.direction in {"east", "west"})
+    if version.startswith("1.3") and (north_first or first_axis.name.lower() in {"northing", "southing"}):
+        return f"{south},{west},{north},{east}"
+    return f"{west},{south},{east},{north}"
 
 def _looks_like_xml(raw: bytes) -> bool:
     stripped = raw.lstrip()

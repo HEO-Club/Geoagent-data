@@ -180,6 +180,22 @@ test('Overpass receipts preserve each endpoint and distinguish a timeout from an
   assert.equal(empty.diagnostics.attempts[0].outcome, 'success');
 });
 
+test('satellite receipts distinguish catalog matches from usable pixels', () => {
+  for (const [preview_status, coverage, summary] of [
+    ['no_valid_pixels', true, /来自所选场景且通过质量筛选/], ['no_scene', false, /未找到/],
+  ]) {
+    const item = tool({tool:'satellite_imagery_query__retrieve', result:{content:[
+      {type:'text', text:JSON.stringify({ok:true, result:{coverage, preview_status}})},
+    ]}});
+    const receipt = toPublicTool(item, true, redact);
+    assert.equal(receipt.previewStatus, preview_status);
+    assert.equal(receipt.imageCount, 0);
+    assert.match(receipt.summary, summary);
+  }
+  const protocolError = tool({result:{isError:true, content:[]}});
+  assert.equal(toPublicTool(protocolError, true, redact).status, 'failed');
+});
+
 test('streetview receipts distinguish a missing date from missing spatial coverage', () => {
   const item = tool({tool:'streetview_query__change_time', result:{content:[{type:'text',
     text:JSON.stringify({ok:true, result:{coverage:false, spatial_coverage:true}})}]}});

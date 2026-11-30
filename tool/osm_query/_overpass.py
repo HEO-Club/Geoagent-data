@@ -14,6 +14,7 @@ from typing import Any, Protocol, runtime_checkable
 from tool._http_retry import read_with_retry
 from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
+from tool.osm_query._way_geometry import way_geometry
 from tool.runtime.result_store import resolve_result, store_result
 
 _DEFAULT_ENDPOINT = "https://overpass-api.de/api/interpreter"
@@ -189,7 +190,8 @@ def execute_count(
         return Observation(ok=True, result=result)
     try:
         provider, ql, raw = run_overpass(inputs, ctx, count=True)
-        counts = _provider_counts(raw)
+        element_query = bool(inputs.get("overpass_ql")) and not re.search(r"\bout\s+count\b", ql, re.IGNORECASE)
+        counts = parse_overpass_counts(raw, allow_element_rows=element_query)
     except OverpassInputError as exc:
         return _fail(str(exc), exc.error_code)
     except OverpassProviderError as exc:
@@ -299,6 +301,10 @@ def normalize_elements(raw: dict[str, Any], *, include_geometry: bool) -> list[d
                     except (TypeError, ValueError):
                         continue
             row["geometry"] = geometry
+            if osm_type == "way":
+                classified = way_geometry(geometry, tags, item.get("nodes"))
+                if classified["type"] == "Polygon":
+                    row["geometry"] = classified
         bounds = item.get("bounds")
         if isinstance(bounds, dict):
             try:
@@ -495,26 +501,31 @@ def _endpoint() -> str:
     return endpoint
 
 
-def _provider_counts(raw: dict[str, Any]) -> dict[str, int]:
+def parse_overpass_counts(raw: dict[str, Any], *, allow_element_rows: bool = False) -> dict[str, int]:
     elements = raw.get("elements")
-    if not isinstance(elements, list):
-        raise OverpassProviderError("Overpass count 回执缺少 elements", "provider_error")
-    for item in elements:
-        if isinstance(item, dict) and item.get("type") == "count" and isinstance(item.get("tags"), dict):
-            tags = item["tags"]
-            return {
-                "nodes": _int(tags.get("nodes")),
-                "ways": _int(tags.get("ways")),
-                "relations": _int(tags.get("relations")),
-                "total": _int(tags.get("total")),
-            }
-    normalized = normalize_elements(raw, include_geometry=False)
-    return {
-        "nodes": sum(item["osm_type"] == "node" for item in normalized),
-        "ways": sum(item["osm_type"] == "way" for item in normalized),
-        "relations": sum(item["osm_type"] == "relation" for item in normalized),
-        "total": len(normalized),
-    }
+    if not isinstance(elements, list) or raw.get("remark"):
+        raise OverpassProviderError("Overpass count 回执不完整", "provider_error")
+    if allow_element_rows and all(isinstance(row, dict) and row.get("type") in _ALLOWED_ELEMENT_TYPES for row in elements):
+        return _count_local(normalize_elements(raw, include_geometry=False), None)["counts"]
+    if len(elements) != 1 or not isinstance(elements[0], dict) or elements[0].get("type") != "count":
+        raise OverpassProviderError("Overpass 未返回唯一的 count 记录", "provider_error")
+    tags = elements[0].get("tags")
+    if not isinstance(tags, dict):
+        raise OverpassProviderError("Overpass count 缺少统计字段", "provider_error")
+    counts = {}
+    for field in ("nodes", "ways", "relations", "areas", "total"):
+        if field in tags:
+            value = tags[field]
+            if not re.fullmatch(r"[0-9]{1,20}", str(value)):
+                raise OverpassProviderError(f"Overpass count 字段 {field} 无效", "provider_error")
+            counts[field] = int(value)
+    if {"nodes", "ways", "relations"} <= counts.keys():
+        subtotal = sum(counts[k] for k in counts if k != "total")
+        if counts.setdefault("total", subtotal) != subtotal:
+            raise OverpassProviderError("Overpass 总计与分类数量不一致", "provider_error")
+    if "total" not in counts:
+        raise OverpassProviderError("Overpass 缺少总计和完整的分类数量", "provider_error")
+    return counts
 
 
 def _count_local(elements: list[Any], group_by_raw: Any) -> dict[str, Any]:
@@ -636,13 +647,6 @@ def _safe_scalar(value: Any) -> Any:
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)
-
-
-def _int(raw: Any) -> int:
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 0
 
 
 def _enabled() -> bool:

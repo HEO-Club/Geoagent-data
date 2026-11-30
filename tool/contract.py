@@ -21,7 +21,7 @@ class RuntimeContext:
     current_image: str | None = None
     current_images: list[str] = field(default_factory=list)
     previous_tool_result: dict[str, Any] | None = None
-    active_area: str | None = None
+    active_area: str | dict[str, Any] | list[Any] | None = None
     active_session: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
     image_store: ImageStore | None = None

@@ -66,6 +66,36 @@ def test_empty_inputs_are_missing_input() -> None:
     assert observation.error_code == "missing_input"
 
 
+@pytest.mark.parametrize("kind", ["feature", "featurecollection", "geometrycollection", "elements"])
+def test_source_and_reference_inherit_crs_before_combining_members(kind) -> None:
+    xy = Transformer.from_crs(4326, 3857, always_xy=True).transform(.5, 0)
+    point = {"type": "Point", "coordinates": xy, "crs": "EPSG:3857"}
+    local = {"type": "Point", "coordinates": [.4, 0]}
+    if kind == "feature":
+        wrapped = _feature(point, fid="child")
+    elif kind == "featurecollection":
+        # CRS on an individual feature (without a tag on its geometry) and a
+        # second feature in a different CRS need converting before the union.
+        wrapped = _geojson({**_feature({"type":"Point", "coordinates": xy}, fid="a"), "crs":"EPSG:3857"},
+                           _feature(local, fid="b"))
+    elif kind == "geometrycollection":
+        wrapped = {"type": "GeometryCollection", "geometries": [point, local]}
+    else:
+        wrapped = {"elements": [{"geometry": point}, {"geometry": local}]}
+    src = _filter(inputs={"source_result": wrapped, "geometry": _BOX, "relation": "within"})
+    ref = _filter(inputs={"source_result": _BOX, "geometry": wrapped, "relation": "contains"})
+    assert src.ok and ref.ok
+    assert src.result["count"] == (2 if kind in {"featurecollection", "elements"} else 1)
+    assert ref.result["count"] == 1
+
+
+def test_unknown_crs_on_inner_geometry_fails_on_both_sides() -> None:
+    feature = _feature({**_MID_NEAR, "crs": "not-a-crs"}, fid="bad")
+    for source, ref in ((feature, _BOX), (_BOX, feature)):
+        result = _filter(inputs={"source_result": source, "geometry": ref, "relation": "intersects"})
+        assert not result.ok and result.error_code == "invalid_input"
+
+
 def test_near_without_distance_is_missing_input() -> None:
     observation = _filter(
         inputs={
@@ -165,6 +195,74 @@ def test_near_uses_line_geometry_not_endpoint_label() -> None:
     assert near_label.ok is True and near_label.result is not None
     assert near_label.result["kept"] == 0
     assert near_label.result["count"] == 0
+
+
+@pytest.mark.parametrize(("reference", "distance"), [
+    ({"type": "Point", "coordinates": [-179.99, 0]}, 2226.39),
+    ({"type": "LineString", "coordinates": [[179.98, .01], [-179.98, .01]]}, 1105.74),
+])
+def test_near_across_the_antimeridian(reference: dict, distance: float) -> None:
+    source = _geojson(_feature({"type": "Point", "coordinates": [179.99, 0]}, fid="east"))
+    observation = _filter(inputs={
+        "source_result": source, "geometry": reference, "relation": "near", "distance_m": 3000,
+    })
+    assert observation.ok and observation.result is not None
+    assert observation.result["kept"] == 1
+    assert observation.result["features"][0]["distance_m"] == pytest.approx(distance, abs=0.1)
+
+
+@pytest.mark.parametrize("bbox", [[179, -1, -179, 1], {"west": 179, "south": -1, "east": -179, "north": 1}])
+def test_wrapped_bbox_includes_both_sides_and_the_meridian(bbox):
+    points = [_feature({"type": "Point", "coordinates": [lon, 0]}, fid=str(lon))
+              for lon in [179.5, -179.5, 180, -180, 179, -179, 0]]
+    crossing = _feature({"type": "LineString", "coordinates": [[179.6, 0], [-179.6, 0]]}, fid="crossing")
+    at_zero = _feature({"type": "LineString", "coordinates": [[-1, 0], [1, 0]]}, fid="at_zero")
+    reply = _filter(inputs={"source_result": _geojson(*points, crossing, at_zero), "relation": "within",
+                            "geometry": bbox})
+    assert reply.ok, reply.error
+    assert [f["properties"]["id"] for f in reply.result["features"]] == ["179.5", "-179.5", "180", "-180", "crossing"]
+
+
+def test_bare_geometry_collection_usable_as_source_and_reference():
+    collection = {"type": "GeometryCollection", "geometries": [_RIVER, _FAR]}
+    reply = _filter(inputs={"source_result": collection, "relation": "intersects", "geometry": collection})
+    assert reply.ok and reply.result["count"] == 1
+
+
+def test_explicit_projection_preserves_datum_case():
+    proj = "+proj=utm +zone=33 +datum=WGS84 +units=m +no_defs"
+    location = [13.4, 52.5]
+    xy = Transformer.from_crs("EPSG:4326", "EPSG:32633", always_xy=True).transform(*location)
+    reply = _filter(inputs={"source_result": {"type": "Point", "coordinates": xy, "crs": proj},
+                            "relation": "near", "geometry": location, "distance_m": 1})
+    assert reply.ok and reply.result["count"] == 1
+
+
+@pytest.mark.parametrize("bbox", [[179, -1, -179, 1], {"west": 179, "south": -1, "east": -179, "north": 1}])
+def test_wrapped_bbox_includes_both_sides_and_the_meridian(bbox):
+    points = [_feature({"type": "Point", "coordinates": [lon, 0]}, fid=str(lon))
+              for lon in [179.5, -179.5, 180, 0]]
+    crossing = _feature({"type": "LineString", "coordinates": [[179.6, 0], [-179.6, 0]]}, fid="crossing")
+    at_zero = _feature({"type": "LineString", "coordinates": [[-1, 0], [1, 0]]}, fid="at_zero")
+    reply = _filter(inputs={"source_result": _geojson(*points, crossing, at_zero), "relation": "within",
+                            "geometry": bbox})
+    assert reply.ok, reply.error
+    assert [f["properties"]["id"] for f in reply.result["features"]] == ["179.5", "-179.5", "180", "crossing"]
+
+
+def test_bare_geometry_collection_usable_as_source_and_reference():
+    collection = {"type": "GeometryCollection", "geometries": [_RIVER, _FAR]}
+    reply = _filter(inputs={"source_result": collection, "relation": "intersects", "geometry": collection})
+    assert reply.ok and reply.result["count"] == 1
+
+
+def test_explicit_projection_preserves_datum_case():
+    proj = "+proj=utm +zone=33 +datum=WGS84 +units=m +no_defs"
+    location = [13.4, 52.5]
+    xy = Transformer.from_crs("EPSG:4326", "EPSG:32633", always_xy=True).transform(*location)
+    reply = _filter(inputs={"source_result": {"type": "Point", "coordinates": xy, "crs": proj},
+                            "relation": "near", "geometry": location, "distance_m": 1})
+    assert reply.ok and reply.result["count"] == 1
 
 
 def test_place_name_geometry_is_invalid() -> None:

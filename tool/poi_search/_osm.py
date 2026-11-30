@@ -116,13 +116,13 @@ class OverpassPoiSearchProvider:
         scope_geocode = None
         radius = None
         selectors: list[str] = []
+        limit = request.top_k
         if request.mode == _MODE_DETAIL:
             selectors = _detail_selectors(request.poi_ids or "")
             if bbox is None and center is not None:
                 bbox = _circle_bounds(center, 1)
             if bbox is None:
                 bbox = _previous_detail_bounds(request.poi_ids or "", self._ctx)
-            limit = request.top_k
         else:
             names = _terms(request.keywords)
             category_filters = _category_filters(request.types)
@@ -153,8 +153,10 @@ class OverpassPoiSearchProvider:
             selectors = [f"nwr{tags}{name_filter}{spatial};" for tags in category_filters if tags or name_filter]
             if not selectors:
                 selectors = [f'nwr[~"{_POI_KEYS}"~"."]{spatial};']
-            # Fetch a bounded set before ranking the nearby and named candidates.
-            limit = request.top_k * 3 if center is not None or names else request.top_k
+            # Overpass orders its output by type/ID, not by distance or name match.
+            # Read the full bounded candidate set before local filtering/ranking.
+            if center is not None or names:
+                limit = osm._LIMIT_MAX + 1
 
         selection = selectors[0] if len(selectors) == 1 else f"({''.join(selectors)});"
         ql = f"[out:json][timeout:{timeout}][maxsize:{osm._DEFAULT_MAXSIZE}];{selection}out center {limit};"
@@ -170,6 +172,11 @@ class OverpassPoiSearchProvider:
         rows = payload.get("elements") if isinstance(payload, dict) else None
         if not isinstance(rows, list):
             raise EngineUnavailableError("Overpass POI 回执缺少 elements 列表", provider=self.name)
+        if len(rows) > osm._LIMIT_MAX:
+            raise SearchInputError(
+                f"Overpass POI 候选超过 {osm._LIMIT_MAX} 个，无法完整筛选；请缩小范围或细化类别",
+                "needs_acquisition",
+            )
         hits = _poi_rows(rows, request, center=center, radius=radius)
         applied: dict[str, Any] = {}
         if bbox is not None:

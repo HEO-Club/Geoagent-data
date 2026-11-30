@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -239,9 +240,16 @@ def _run(
         "assumptions": list(_ASSUMPTIONS),
     }
     if operation == "exif":
+        complete = snapshot.gps_latitude is not None and snapshot.gps_longitude is not None
+        status = "absent"
+        if complete:
+            status = "complete"
+        elif snapshot.gps_raw or snapshot.gps_altitude is not None:
+            status = "incomplete"
         result["gps"] = {
-            "present": snapshot.gps_latitude is not None
-            and snapshot.gps_longitude is not None,
+            "present": complete,
+            "status": status,
+            "raw": snapshot.gps_raw,
             "latitude": snapshot.gps_latitude,
             "longitude": snapshot.gps_longitude,
             "altitude": snapshot.gps_altitude,
@@ -266,6 +274,7 @@ class _Snapshot:
         self.gps_latitude: float | None = None
         self.gps_longitude: float | None = None
         self.gps_altitude: float | None = None
+        self.gps_raw: dict[str, Any] = {}
         self.width: int | None = None
         self.height: int | None = None
         self.orientation: int | None = None
@@ -333,13 +342,24 @@ def _fill_exif(snapshot: _Snapshot, exif: Image.Exif) -> None:
         snapshot.datetime_digitized = _as_text(exif.get(Base.DateTimeDigitized))
 
     gps_ifd = _ifd(exif, IFD.GPSInfo)
+    for tag in (GPS.GPSLatitude, GPS.GPSLongitude):
+        if tag in gps_ifd:
+            values = gps_ifd[tag]
+            components = values if isinstance(values, (tuple, list)) else [values]
+            numbers = [_to_float(part) for part in components]
+            snapshot.gps_raw[tag.name] = [n if n is not None and math.isfinite(n) else None for n in numbers]
+    for ref in (GPS.GPSLatitudeRef, GPS.GPSLongitudeRef):
+        if ref in gps_ifd:
+            snapshot.gps_raw[ref.name] = _as_text(gps_ifd[ref])
     snapshot.gps_latitude = _gps_coordinate(
-        gps_ifd.get(GPS.GPSLatitude),
-        gps_ifd.get(GPS.GPSLatitudeRef),
+        snapshot.gps_raw.get("GPSLatitude"),
+        snapshot.gps_raw.get("GPSLatitudeRef"),
+        latitude=True,
     )
     snapshot.gps_longitude = _gps_coordinate(
-        gps_ifd.get(GPS.GPSLongitude),
-        gps_ifd.get(GPS.GPSLongitudeRef),
+        snapshot.gps_raw.get("GPSLongitude"),
+        snapshot.gps_raw.get("GPSLongitudeRef"),
+        latitude=False,
     )
     snapshot.gps_altitude = _gps_altitude(
         gps_ifd.get(GPS.GPSAltitude),
@@ -559,47 +579,39 @@ def _ifd(exif: Image.Exif, ifd: IFD) -> dict[int, Any]:
     return dict(loaded) if loaded else {}
 
 
-def _gps_coordinate(values: Any, ref: Any) -> float | None:
-    if isinstance(values, (int, float)):
-        degrees = float(values)
-    elif isinstance(values, (tuple, list)):
-        parts = [_to_float(item) for item in values]
-        if any(part is None for part in parts):
+def _gps_coordinate(components: list[float | None] | None, ref: str | None, *, latitude: bool) -> float | None:
+    token = (ref or "").upper()
+    if token not in (("N", "S") if latitude else ("E", "W")):
+        return None
+    if not components or len(components) not in (1, 3):
+        return None
+    degrees = components[0]
+    if degrees is None or degrees < 0:
+        return None
+    if len(components) == 3:
+        minutes, seconds = components[1:]
+        if minutes is None or seconds is None or not (0 <= minutes < 60 and 0 <= seconds < 60):
             return None
-        if len(parts) == 3:
-            degrees = parts[0] + parts[1] / 60.0 + parts[2] / 3600.0
-        elif len(parts) == 1:
-            degrees = parts[0]
-        else:
-            return None
-    else:
-        degrees = _to_float(values)
-        if degrees is None:
-            return None
-    token = (_as_text(ref) or "").upper()
-    if token in {"S", "W"} and degrees > 0:
-        return -degrees
-    if token in {"N", "E"} and degrees < 0:
-        return abs(degrees)
-    return degrees
+        degrees += minutes / 60.0 + seconds / 3600.0
+    if degrees > (90 if latitude else 180):
+        return None
+    return -degrees if token in {"S", "W"} else degrees
 
 
 def _gps_altitude(value: Any, ref: Any) -> float | None:
     altitude = _to_float(value)
-    if altitude is None:
+    if altitude is None or not math.isfinite(altitude):
         return None
-    if _altitude_below_sea(ref):
-        return -abs(altitude)
-    return altitude
-
-
-def _altitude_below_sea(ref: Any) -> bool:
-    if ref in {1, "1"}:
-        return True
     if isinstance(ref, (bytes, bytearray)):
-        return len(ref) > 0 and ref[0] == 1
-    text = _as_text(ref)
-    return text == "1"
+        ref = ref[0] if len(ref) == 1 else -1
+    if isinstance(ref, str):
+        ref = ref.strip()
+    # EXIF 3 uses 0/1 for the ellipsoid and 2/3 for mean sea level.
+    if ref in (1, 3, "1", "3"):
+        return -abs(altitude)
+    if ref in (None, 0, 2, "0", "2"):
+        return altitude
+    return None
 
 
 def _fs_timestamp(epoch: float) -> str:

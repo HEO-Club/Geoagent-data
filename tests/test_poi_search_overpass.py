@@ -33,6 +33,37 @@ def _call(session, arguments, operation="poi_search"):
     return session.call(f"poi_search__{operation}", {"purpose": "验证 POI", **arguments})
 
 
+def test_browse_uses_original_city_and_candidate_set(session, monkeypatch):
+    from tool.poi_search._amap import AmapPoiSearchProvider
+
+    cities = []
+    def search(_self, request):
+        cities.append(request.city)
+        return {"pois": [{"name": request.city + label, "id": label} for label in "ABC"]}
+    monkeypatch.setenv("AMAP_WEB_KEY", "fixture")
+    monkeypatch.setattr(AmapPoiSearchProvider, "search", search)
+    def browse(city, n):
+        out = _call(session, {"area": city, "provider":"amap", "filters": {"page": n}, "top_k": 1}, "browse")
+        assert out["ok"], out
+        return [row["name"] for row in out["result"]["results"]]
+    initial = _call(session, {"area":"北京", "query":"公园", "provider":"amap"})
+    assert initial["ok"], initial
+    assert browse("北京", 1) == ["北京A"]
+    assert browse("北京", 2) == ["北京B"]
+    assert browse("北京", 4) == []
+    assert browse("北京", 3) == ["北京C"]
+    assert cities == ["北京"]
+    assert browse("上海", 1) == ["上海A"]
+    assert cities == ["北京", "上海"]
+    for unrelated in [
+        {"operation":"geocode","results":[{"name":"北京", "source":"amap", "provider_id":"1"}]},
+        {"operation":"keyword_search","results":[{"url":"https://example.invalid/news"}]},
+    ]:
+        session.ctx.previous_tool_result = unrelated
+        assert browse("上海", 1) == ["上海A"]
+    assert cities == ["北京", "上海", "上海", "上海"]
+
+
 @pytest.mark.parametrize("operation", ["poi_search", "browse"])
 def test_removed_provider_is_rejected_before_network_access(session, operation):
     outcome = _call(session, {"provider": "google", "query": "Tokyo Tower"}, operation)
@@ -75,6 +106,26 @@ def test_foreign_bbox_uses_regional_overpass_and_searches_a_literal_name(session
     assert hit["provider_id"] == "node/123"
     assert hit["source"] == "overpass" and hit["name"] == "Cafe (A+B)"
     assert hit["location"] == {"lat": 52.516, "lon": 13.378, "crs": "wgs84"}
+
+
+def test_around_applies_top_k_after_filtering_all_bounded_candidates(session, monkeypatch):
+    rows = [{"type": "way", "id": i + 1, "center": {"lat": 52.5, "lon": lon},
+             "tags": {"name": f"Park {i + 1}", "leisure": "park"}}
+            for i, lon in enumerate([13.41, 13.42, 13.43, 13.401, 13.4005])]
+
+    def respond(request, timeout):
+        match = re.search(r"out center (\d+);", _query(request))
+        return _reply({"elements": rows[:int(match[1])]})
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    args = {"provider":"overpass", "center":[52.5, 13.4], "query":"Park", "radius_m":100}
+    for k in (1, 2):
+        result = _call(session, {**args, "top_k":k})
+        assert result["ok"]
+        assert [row["provider_id"] for row in result["result"]["results"]] == ["way/5","way/4"][:k]
+    monkeypatch.setattr("tool.poi_search._osm.osm._LIMIT_MAX", 4)
+    overflow = _call(session, {**args, "top_k":1})
+    assert not overflow["ok"] and overflow["error_code"] == "needs_acquisition"
 
 
 @pytest.mark.parametrize("operation", ["poi_search", "browse"])

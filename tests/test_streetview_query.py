@@ -17,6 +17,7 @@ import pytest
 from PIL import Image
 
 from tool import execute
+from tool._call_control import CallControl, current_call
 from tool.contract import Observation, RuntimeContext
 from tool.runtime import FilesystemImageStore
 from tool.streetview_query._streetview import (
@@ -264,7 +265,7 @@ def test_open_reads_nested_geocode_location(monkeypatch: pytest.MonkeyPatch) -> 
             ok=True,
             result={
                 "results": [
-                    {"location": {"lat": 34.89, "lon": 113.67, "crs": "EPSG:4326"}}
+                    {"name": "郑州市", "match_level": "市", "location": {"lat": 34.89, "lon": 113.67, "crs": "EPSG:4326"}}
                 ],
                 "applied": {"provider": "amap"},
             },
@@ -291,7 +292,7 @@ def test_open_place_name_falls_back_to_poi(monkeypatch: pytest.MonkeyPatch) -> N
         return Observation(
             ok=True,
             result={
-                "candidates": [{"location": {"lat": 25.86, "lon": 115.01}}],
+                "candidates": [{"name": "赣州市测试桥", "location": {"lat": 25.86, "lon": 115.01}}],
                 "provider": "amap",
             },
         )
@@ -299,10 +300,10 @@ def test_open_place_name_falls_back_to_poi(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", fake_geocode)
     monkeypatch.setattr(importlib.import_module("tool.poi_search.poi_search"), "execute", fake_poi)
     provider = FakeStreetviewProvider()
-    observation = _call("open", inputs={"area": "某地桥梁"}, provider=provider)
+    observation = _call("open", inputs={"area": "赣州市测试桥", "country_code": "CN"}, provider=provider)
     assert observation.ok is True
     assert observation.result is not None
-    assert observation.result["applied"]["poi_query"] == "某地桥梁"
+    assert observation.result["applied"]["poi_query"] == "赣州市测试桥"
     assert observation.result["applied"]["center"] == {"lat": 25.86, "lon": 115.01}
 
 
@@ -314,7 +315,9 @@ def test_open_place_name_without_geocode_backend_is_unavailable() -> None:
 
 
 @pytest.mark.parametrize("hint", [{"provider": "google"}, {"country_code": "kr"}, {}])
-def test_overseas_name_dispatches_directly_to_google_places(monkeypatch: Any, hint: dict) -> None:
+def test_google_places_is_an_optional_fallback_after_geocoding(monkeypatch: Any, hint: dict) -> None:
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", lambda **kw:
+                        Observation(ok=True, result={"results": [], "applied": {"provider": "opencage"}}))
     def urlopen(request: Any, timeout: float) -> BytesIO:
         assert request.full_url == "https://places.googleapis.com/v1/places:searchText"
         body = json.loads(request.data)
@@ -323,6 +326,7 @@ def test_overseas_name_dispatches_directly_to_google_places(monkeypatch: Any, hi
         return BytesIO(json.dumps({"places": [{
             "id": "test-seoul-city-hall",
             "displayName": {"text": "Seoul City Hall"},
+            "addressComponents": [{"types": ["country"], "shortText": "KR"}],
             "location": {"latitude": 37.5665, "longitude": 126.978},
         }]}).encode())
 
@@ -339,7 +343,7 @@ def test_overseas_name_dispatches_directly_to_google_places(monkeypatch: Any, hi
     assert opened.result["applied"]["center"] == {"lon": 126.978, "lat": 37.5665}
 
 
-def test_google_places_unavailable_falls_back_to_geocoder(monkeypatch: Any) -> None:
+def test_missing_optional_key_is_not_a_failed_lookup(monkeypatch: Any) -> None:
     monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
     monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "")
     ctx = RuntimeContext(extras={"geocode_client": _PlaceNameGeocoder()})
@@ -348,15 +352,11 @@ def test_google_places_unavailable_falls_back_to_geocoder(monkeypatch: Any) -> N
     assert opened.ok and opened.result
     applied = opened.result["applied"]
     assert applied["center"] == {"lon": 113.67, "lat": 34.89}
-    assert applied["place_lookup_errors"] == {"poi": "engine_unavailable"}
-    assert opened.diagnostics == {
-        "provider": "fake", "stage": "panorama_lookup",
-        "attempts": [{"provider": "google", "stage": "configuration", "error_code": "engine_unavailable",
-                      "retry_count": 0}],
-    }
+    assert applied["place_match"]["name"] == "郑州市"
+    assert not opened.diagnostics.get("attempts")
 
 
-def test_open_retains_both_place_resolution_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_open_reports_geocoder_transport_failure_without_requiring_places_key(monkeypatch: pytest.MonkeyPatch) -> None:
     hosts = []
 
     def urlopen(request: Any, timeout: float) -> None:
@@ -376,10 +376,153 @@ def test_open_retains_both_place_resolution_failures(monkeypatch: pytest.MonkeyP
     assert opened.diagnostics == {
         "provider": "opencage", "stage": "place_resolution", "retry_count": 1,
         "attempts": [
-            {"provider": "google", "stage": "configuration", "error_code": "engine_unavailable", "retry_count": 0},
             {"provider": "opencage", "stage": "geocode", "error_code": "tls_eof", "retry_count": 1},
         ],
     }
+
+
+@pytest.mark.parametrize("has_city_candidate", [False, True], ids=["empty", "city-only"])
+def test_open_requires_a_landmark_match_without_google_places_key(monkeypatch, has_city_candidate):
+    from tool.streetview_query import _streetview
+
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "")
+    monkeypatch.setattr(_streetview, "_google_place_candidates", lambda *args: pytest.fail("Google Places was called"))
+    rows = [{"name": "Colombo", "match_level": "city", "formatted_address": "Colombo, Sri Lanka",
+             "location": {"lat": 6.93, "lon": 79.85}}] if has_city_candidate else []
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", lambda **kwargs:
+                        Observation(ok=True, result={"results": rows, "applied": {"provider": "opencage"}}))
+    provider = FakeStreetviewProvider()
+    opened = _call("open", inputs={"area": "Secretariat Halt Colombo"}, provider=provider)
+
+    expected = "insufficient_match" if has_city_candidate else "no_result"
+    assert not opened.ok and opened.error_code == expected
+    assert not opened.session and not provider.search_calls
+    assert opened.diagnostics["attempts"] == [
+        {"provider": "opencage", "stage": "place_resolution", "error_code": expected},
+    ]
+
+
+def test_open_does_not_cover_up_ambiguous_geocode_with_fallback(monkeypatch):
+    from tool.streetview_query import _place_poi, _streetview
+
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "test-places-key")
+    monkeypatch.setattr(_streetview, "_google_place_candidates", lambda *args: pytest.fail("Google Places was called"))
+    monkeypatch.setattr(_place_poi, "resolve_scoped_poi", lambda *args, **kwargs: pytest.fail("Overpass was called"))
+    rows = [{"name": "Old Station", "formatted_address": "Old Station, York",
+             "location": {"lat": lat, "lon": -1.1}} for lat in (53.95, 53.99)]
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", lambda **kwargs:
+                        Observation(ok=True, result={"results": rows, "applied": {"provider": "opencage"}}))
+    provider = FakeStreetviewProvider()
+    opened = _call("open", inputs={"area": "Old Station, York", "country_code": "GB"}, provider=provider)
+
+    assert not opened.ok and opened.error_code == "ambiguous_place"
+    assert not opened.session and not provider.search_calls
+    assert opened.diagnostics["attempts"][0]["provider"] == "opencage"
+
+
+def test_open_reports_conflicting_candidate_addresses_without_coordinates(monkeypatch):
+    from tool.streetview_query import _place_poi
+
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "")
+    monkeypatch.setattr(_place_poi, "resolve_scoped_poi", lambda *args, **kwargs:
+                        Observation(ok=False, error_code="missing_area"))
+    addresses = [f"Old Station, {city}" for city in ("London", "Oxford", "Cambridge", "Edinburgh")]
+    rows = [{"name": "Old Station", "formatted_address": address, "match_level": "station",
+             "location": {"lat": 51.5, "lon": -0.1}} for address in addresses]
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", lambda **kwargs:
+                        Observation(ok=True, result={"results": rows, "applied": {"provider": "opencage"}}))
+    provider = FakeStreetviewProvider()
+    opened = _call("open", inputs={"area": "Old Station, York", "country_code": "GB"}, provider=provider)
+
+    assert not opened.ok and opened.error_code == "insufficient_match"
+    assert opened.result is None and opened.session is None and not provider.search_calls
+    assert opened.diagnostics["place_candidates"] == [
+        {"provider": "opencage", "name": "Old Station", "formatted_address": address, "match_level": "station"}
+        for address in addresses[:3]
+    ]
+
+
+def test_chinese_road_name_cannot_confirm_the_requested_city(monkeypatch):
+    candidate = {"name": "人民广场", "formatted_address": "上海市黄浦区南京西路", "match_level": "兴趣点",
+                 "location": {"lon": 121.473, "lat": 31.232}}
+    response = Observation(ok=True, result={"results": [candidate], "applied": {"provider": "amap"}})
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", lambda **kwargs: response)
+    monkeypatch.setattr(importlib.import_module("tool.poi_search.poi_search"), "execute", lambda **kwargs: response)
+    provider = FakeStreetviewProvider()
+    opened = _call("open", inputs={"area": "人民广场，南京", "country_code": "CN"}, provider=provider)
+    assert not opened.ok and opened.error_code == "insufficient_match"
+    assert not provider.search_calls and opened.result is None and opened.session is None
+    assert opened.diagnostics["place_candidates"][0]["formatted_address"] == candidate["formatted_address"]
+
+
+def test_open_can_find_panorama_after_a_scoped_overpass_match(monkeypatch):
+    from tool.streetview_query import _place_poi, _streetview
+
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "")
+    monkeypatch.setattr(_streetview, "_google_place_candidates", lambda *args: pytest.fail("Google Places was called"))
+    geocode_queries = []
+
+    def geocode(*, purpose, inputs, ctx):
+        geocode_queries.append(inputs["query"])
+        row = {"name": "Rennes", "match_level": "city", "formatted_address": "Rennes, Brittany, France",
+               "location": {"lat": 48.11, "lon": -1.68}}
+        return Observation(ok=True, result={"results": [row], "applied": {"provider": "opencage"}})
+
+    def osm_query(request):
+        assert "nwr.near(area.local)" in request.ql
+        return {"elements": [{"type": "node", "id": 17, "lat": 48.12, "lon": -1.67,
+                              "tags": {"name": "Galerie Exemple", "name:en": "Example Gallery"}}]}
+
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", geocode)
+    monkeypatch.setattr(_place_poi, "geocode", geocode)
+    provider = FakeStreetviewProvider([{
+        "id": "rennes-panorama", "geometry": {"type": "Point", "coordinates": [-1.67, 48.12]},
+        "thumb_1024_url": "https://example.test/rennes.jpg",
+    }])
+    ctx = RuntimeContext(extras={"osm_query_provider": SimpleNamespace(query=osm_query)})
+    query = "Example Gallery, Rennes, France"
+    opened = _call("open", inputs={"area": query, "country_code": "FR"}, provider=provider, ctx=ctx)
+
+    assert opened.ok and opened.result["coverage"]
+    assert opened.result["viewpoint"]["image_id"] == "rennes-panorama"
+    assert geocode_queries == [query, "Rennes, France"]
+    assert len(provider.search_calls) == 1
+    applied = opened.result["applied"]
+    assert applied["poi_provider"] == "overpass"
+    assert applied["center"] == {"lat": 48.12, "lon": -1.67}
+    assert applied["place_scope"]["scope_query"] == "Rennes, France"
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["valid-primary", "cancel-after-primary"])
+def test_open_uses_exact_geocode_without_calling_fallback(monkeypatch, cancelled):
+    from tool.streetview_query import _place_poi, _streetview
+
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "test-places-key")
+    monkeypatch.setattr(_streetview, "_google_place_candidates", lambda *args: pytest.fail("Google Places was called"))
+    monkeypatch.setattr(_place_poi, "resolve_scoped_poi", lambda *args, **kwargs: pytest.fail("Overpass was called"))
+    control = CallControl()
+
+    def geocode(*, purpose, inputs, ctx):
+        if cancelled:
+            control.cancelled.set()
+        row = {"name": "Seoul City Hall", "formatted_address": "Seoul, South Korea",
+               "location": {"lat": 37.5665, "lon": 126.978}}
+        return Observation(ok=True, result={"results": [row], "applied": {"provider": "opencage"}})
+
+    monkeypatch.setattr(importlib.import_module("tool.geocode.geocode"), "execute", geocode)
+    provider = FakeStreetviewProvider()
+    token = current_call.set(control)
+    try:
+        opened = _call("open", inputs={"area": "Seoul City Hall, Seoul"}, provider=provider)
+    finally:
+        current_call.reset(token)
+
+    if cancelled:
+        assert not opened.ok and opened.error_code == "cancelled"
+        assert not opened.session and not provider.search_calls
+    else:
+        assert opened.ok and opened.session and len(provider.search_calls) == 1
+        assert opened.result["applied"]["geocode_provider"] == "opencage"
 
 
 def test_open_with_no_nearby_images_is_no_coverage() -> None:
@@ -428,6 +571,81 @@ def test_navigate_moves_along_sequence() -> None:
     assert moved.result["moved"] is True
     assert moved.result["viewpoint"]["image_id"] == "img_b"
     assert moved.session == opened.session
+
+
+@pytest.mark.parametrize("continuation", ["available", "absent", "cycle"])
+def test_mapillary_navigate_requires_confirmed_sequence_position(monkeypatch, continuation):
+    provider = MapillaryStreetviewProvider(access_token="fixture", endpoint="https://example.test",
+                                          timeout_sec=2, user_agent="test")
+    images = FakeStreetviewProvider().images
+    cursors = []
+
+    def serve(path, params, **kwargs):
+        if path == "/images":
+            return {"data": [images["img_b"]]}
+        if path != "/image_ids":
+            return images[path[1:]]
+        after = params.get("after")
+        cursors.append(after)
+        if after and continuation == "available":
+            return {"data": [{"id":"img_b"}, {"id":"img_c"}]}
+        page = {"data": [{"id":"img_a"}]}
+        if continuation != "absent":
+            page["paging"] = {"next": "/image_ids?after=second"}
+        return page
+
+    monkeypatch.setattr(provider, "_get_json", serve)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    opened = _call("open", inputs={"coordinates":list(_image_lonlat(images["img_b"]))}, ctx=ctx)
+    move = _call("navigate", inputs={"session":opened.session, "direction":"forward"}, ctx=ctx)
+    assert cursors == ([None] if continuation == "absent" else [None, "second"])
+    if continuation == "available":
+        assert move.ok and move.result["moved"] and move.result["viewpoint"]["image_id"] == "img_c"
+    else:
+        assert not move.ok and move.error_code == "incomplete_sequence"
+        stay = _call("navigate", inputs={"session":opened.session, "direction":"forward", "distance_m":0}, ctx=ctx)
+        assert stay.ok and not stay.result["moved"] and stay.result["viewpoint"]["image_id"] == "img_b"
+
+
+@pytest.mark.parametrize("args", [{"direction": "west"}, {"direction": "forward", "distance_m": 0}])
+def test_sequence_keeps_current_view_when_no_requested_movement(args):
+    provider = FakeStreetviewProvider()
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    opened = _call("open", inputs={"coordinates": [113.67, 34.89]}, ctx=ctx)
+    result = _call("navigate", inputs={"session": opened.session, **args}, ctx=ctx)
+    assert result.ok and not result.result["moved"]
+    assert result.result["viewpoint"] == opened.result["viewpoint"]
+    if "distance_m" in args:
+        assert result.result["applied"]["displacement_m"] == 0 and not provider.sequence_calls
+
+
+@pytest.mark.parametrize("time_range,after,expected", [
+    ("2018", "page2", "old"), ("earliest", "page2", "old"), ("latest", "page2", "recent"),
+    ("2018", None, "partial_coverage_search"), ("earliest", None, "partial_coverage_search"),
+])
+def test_mapillary_history_passes_dates_and_checks_continuations(monkeypatch, time_range, after, expected):
+    provider = MapillaryStreetviewProvider(access_token="fixture", endpoint="https://example.test",
+                                          timeout_sec=2, user_agent="test")
+    requests = []
+    def serve(path, params, **kwargs):
+        requests.append(dict(params))
+        page2 = params.get("after") == "page2"
+        date = "2018-01-01" if page2 else "2024-01-01"
+        row = {"id": "old" if page2 else "recent", "lat": 52.5, "lon": 13.4, "captured_at": date}
+        if page2:
+            return {"data": [row]}
+        return {"data": [row], "paging": {"next": "/images?after=page2" if after else "/next"}}
+
+    monkeypatch.setattr(provider, "_get_json", serve)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    selection = _call("change_time", inputs={"area": {"lat": 52.5, "lon": 13.4}, "time_range": time_range}, ctx=ctx)
+    assert len(requests) == (2 if after else 1)
+    if time_range == "2018":
+        assert all(r["start_captured_at"].startswith("2018-01-01") and r["end_captured_at"].startswith("2018-12-31") for r in requests)
+    if after:
+        assert selection.ok and selection.result["viewpoint"]["image_id"] == expected
+    else:
+        assert not selection.ok and selection.error_code == expected
 
 
 def test_change_time_hits_year_and_miss_does_not_keep_current() -> None:
@@ -630,6 +848,152 @@ def test_mapillary_search_sends_radius_and_token(monkeypatch: Any) -> None:
     assert "thumb_1024_url" not in fields
 
 
+@pytest.mark.parametrize("detail,expected", [
+    ({"id": "candidate", "geometry": {"coordinates": [13.4002, 52.5]}}, "matched"),
+    ({"id": "candidate", "geometry": {"coordinates": [13.5, 52.5]}}, "outside"),
+    ({"id": "candidate"}, "unknown"),
+    ({"id": "other", "geometry": {"coordinates": [13.4, 52.5]}}, "unknown"),
+])
+def test_mapillary_candidate_position_is_verified_by_id(monkeypatch, detail, expected):
+    provider = MapillaryStreetviewProvider(access_token="fixture", endpoint="https://example.test",
+                                           timeout_sec=2, user_agent="test")
+    paths = []
+
+    def fixture(path, params, **kwargs):
+        paths.append(path)
+        return {"data": [{"id": "candidate"}]} if path == "/images" else detail
+
+    monkeypatch.setattr(provider, "_get_json", fixture)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    response = _call("open", inputs={"coordinates": [13.4, 52.5]}, ctx=ctx)
+    assert paths == ["/images", "/candidate"]
+    if expected == "unknown":
+        assert response.error_code == "panorama_location_unknown" and "candidate" in response.error
+    elif expected == "outside":
+        assert response.ok and not response.result["coverage"]
+    else:
+        assert response.ok and response.result["viewpoint"]["lon"] == 13.4002
+        assert response.result["applied"]["center"]["lon"] == 13.4
+
+
+def test_mapillary_bbox_requests_and_filters_the_whole_rectangle(monkeypatch):
+    provider = MapillaryStreetviewProvider(access_token="fixture", endpoint="https://example.test",
+                                           timeout_sec=2, user_agent="test")
+    rows = [{"id": "outside", "lat": 52.5011, "lon": 13.4},
+            {"id": "inside", "lat": 52.5, "lon": 13.409}]
+
+    def fixture(path, params, **kwargs):
+        if "radius" in params:
+            assert params["radius"] == "50"
+            return {"data": []}
+        assert params["bbox"] == "13.39,52.499,13.41,52.501" and "radius" not in params
+        return {"data": rows}
+
+    monkeypatch.setattr(provider, "_get_json", fixture)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    area = {"bbox": [13.39, 52.499, 13.41, 52.501]}
+    response = _call("open", inputs={"area": area}, ctx=ctx)
+    assert response.ok and response.result["viewpoint"]["image_id"] == "inside"
+    rows.pop()
+    response = _call("open", inputs={"area": area}, ctx=ctx)
+    assert response.ok and not response.result["coverage"]
+
+
+@pytest.mark.parametrize("truncation", ["limit", "next", "complete"])
+def test_mapillary_small_rectangle_uses_enclosing_circle_and_handles_truncation(monkeypatch, truncation):
+    provider = MapillaryStreetviewProvider(access_token="fixture", endpoint="https://example.test",
+                                           timeout_sec=2, user_agent="test")
+
+    def fixture(path, params, **kwargs):
+        assert 30 < int(params["radius"]) <= 50 and "bbox" not in params
+        n = int(params["limit"]) if truncation == "limit" else 1
+        outside = [{"id": str(i), "lat": 52.51685, "lon": 13.37675} for i in range(n)]
+        return {"data": outside, "paging": {"next": "cursor"} if truncation == "next" else {}}
+
+    monkeypatch.setattr(provider, "_get_json", fixture)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    response = _call("open", inputs={"area": {"bbox": [13.3764, 52.5164, 13.3771, 52.5168]}}, ctx=ctx)
+    if truncation == "complete":
+        assert response.ok and not response.result["coverage"]
+    else:
+        assert response.error_code == "partial_coverage_search"
+
+
+@pytest.mark.parametrize("first_page,expected_error", [
+    ({"data": [{"id": "position_unknown"}]}, "panorama_location_unknown"),
+    ({"data": [{"id": "beyond_box", "lat": 52.503, "lon": 13.4}], "paging": {"next": "cursor"}}, None),
+])
+def test_mapillary_large_rectangle_empty_full_query_after_partial_probe(monkeypatch, first_page, expected_error):
+    provider = MapillaryStreetviewProvider(access_token="fixture", endpoint="https://example.test",
+                                           timeout_sec=2, user_agent="test")
+    paths = []
+
+    def fixture(path, params, **kwargs):
+        paths.append(path)
+        if path != "/images":
+            return {"id": "position_unknown"}
+        return {"data": []} if "bbox" in params else first_page
+
+    monkeypatch.setattr(provider, "_get_json", fixture)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    response = _call("open", inputs={"area": {"bbox": [13.39, 52.499, 13.41, 52.501]}}, ctx=ctx)
+    assert paths.count("/images") == 2
+    if expected_error:
+        assert response.error_code == expected_error and "position_unknown" in response.error
+    else:
+        assert response.ok and response.result["coverage"] is False
+
+
+@pytest.mark.parametrize("cross_segment", [False, True])
+def test_baidu_second_navigation_fetches_destination_road_links(monkeypatch, cross_segment):
+    from tool.streetview_query._baidu import BaiduPanoramaProvider, wgs84_to_bdmc
+
+    provider = BaiduPanoramaProvider()
+    positions = {name: wgs84_to_bdmc(113.67 + i * 0.0002, 34.89)
+                 for i, name in enumerate(("A", "B", "C"))}
+    hops = {"A": ["B"], "B": ["A", "C"], "C": ["B"]}
+    details = []
+
+    def row(pid):
+        x, y = positions[pid]
+        return {"PID": pid, "X": x * 100, "Y": y * 100}
+
+    def fixture(params, **kwargs):
+        if params["qt"] == "qsdata":
+            return {"content": {"id": "A"}}
+        sid = params["sid"]
+        details.append(sid)
+        neighbours = [row(pid) for pid in hops[sid]]
+        if cross_segment:
+            return {"content": [{**row(sid), "Roads": [{"IsCurrent": 1, "Panos": [row(sid)]},
+                                                         {"IsCurrent": 0, "Panos": None}], "Links": neighbours}]}
+        return {"content": [{**row(sid), "Roads": [{"Panos": neighbours}]}]}
+
+    monkeypatch.setattr(provider, "_get_json", fixture)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    op = _call("open", inputs={"coordinates": [113.67, 34.89]}, ctx=ctx)
+    assert op.ok and op.result["viewpoint"]["image_id"] == "A"
+    for expected in ("B", "C"):
+        nav = _call("navigate", inputs={"session": op.session, "direction": 90}, ctx=ctx)
+        assert nav.ok and nav.result["moved"] and nav.result["viewpoint"]["image_id"] == expected
+    assert details == ["A", "B"]
+
+
+def test_baidu_sdata_exposes_immediate_road_neighbors_and_linked_segments():
+    from tool.streetview_query._baidu import _record_from_sdata
+
+    def point(pid, order):
+        return {"PID": pid, "Order": order, "X": 1352060000 + order * 1000, "Y": 363999000}
+
+    raw = {
+        "Roads": [{"IsCurrent": 1, "Panos": [point("distant", 3), point("next", 2), point("current", 1), point("prev", 0)]},
+                  {"IsCurrent": 0, "Panos": [point("unlinked", 0)]}],
+        "Links": [point("turn", 0), point("next", 2), {"PID": "prev"}],
+    }
+    neighbors = _record_from_sdata(raw, panoid="current")["neighbors"]
+    assert sorted(p["id"] for p in neighbors) == ["next", "prev", "turn"]
+
+
 def test_mapillary_capture_keeps_the_opened_provider_when_google_is_default(monkeypatch: Any) -> None:
     record = {
         "id": "mly_1", "geometry": {"type": "Point", "coordinates": [139.7005, 35.6595]},
@@ -734,11 +1098,17 @@ def test_google_area_time_selection_preserves_other_dates_and_distinguishes_no_p
     ctx = RuntimeContext()
     first = _call("change_time", inputs={"area": {"lon": 139.7005, "lat": 35.6595}, "time_range": "earliest"}, ctx=ctx)
     assert first.ok and first.result["spatial_coverage"] and first.result["coverage"]
-    assert first.result["viewpoint"]["captured_at"] == "2018-07-01"
+    assert first.result["viewpoint"]["captured_at"] == "2018-07"
+    assert first.result["viewpoint"]["captured_at_precision"] == "month"
+    for day in ("2018-07-01", "2018-07-02", {"start": "2018-06-28", "end": "2018-07-11"}):
+        uncertain = _call("change_time", inputs={"session": first.session, "time_range": day}, ctx=ctx)
+        assert not uncertain.ok and uncertain.error_code == "date_precision_insufficient"
+    month = _call("change_time", inputs={"session": first.session, "time_range": "2018-07"}, ctx=ctx)
+    assert month.ok and month.result["coverage"] and month.result["viewpoint"]["captured_at"] == "2018-07"
     assert first.diagnostics == {"stage": "time_selection", "provider": "google"}
     missed = _call("change_time", inputs={"session": first.session, "time_range": "2000"}, ctx=ctx)
     assert missed.ok and missed.result["spatial_coverage"] and not missed.result["coverage"]
-    assert missed.result["available_dates"] == ["2018-07-01", "2019-05-01"]
+    assert missed.result["available_dates"] == ["2018-07", "2019-05"]
     assert "available_dates" in missed.result["next_action"]
     assert missed.result["viewpoint"] is None
     assert _call("capture", inputs={"session": first.session}, ctx=ctx).error_code == "no_coverage"
@@ -748,6 +1118,23 @@ def test_google_area_time_selection_preserves_other_dates_and_distinguishes_no_p
     assert empty.ok and not empty.result["spatial_coverage"] and not empty.result["coverage"]
     assert empty.result["available_dates"] == [] and empty.session != first.session
     assert points == [(139.7005, 35.6595), (13.4, 52.5)]
+
+
+@pytest.mark.parametrize(("provider", "precision", "expected"), [
+    ("google", None, "2018-07"),
+    ("google", "day", "2018-07-01"),
+    ("mapillary", None, "2018-07-01"),
+])
+def test_restore_capture_date_precision(provider, precision, expected):
+    from tool.streetview_query._streetview import _load_session, restore_runtime_context
+
+    ctx = RuntimeContext()
+    viewpoint = {"image_id": "PHOTO0001", "lat": 35.6, "lon": 139.7, "captured_at": "2018-07-01"}
+    if precision:
+        viewpoint["captured_at_precision"] = precision
+    restore_runtime_context({"session": "sv_0001", "coverage": True, "applied": {"provider": provider},
+                             "viewpoint": viewpoint}, ctx)
+    assert _load_session({"session": "sv_0001"}, ctx, required=True).captured_at == expected
 
 
 @pytest.mark.parametrize("spatial_neighbor", [False, True])
@@ -778,9 +1165,67 @@ def test_google_navigation_uses_spatial_neighbors_and_excludes_timeline(monkeypa
     assert moved.diagnostics == {"provider": "google", "stage": "navigation"}
     assert len(requests) == 1
     dated = _call("change_time", inputs={"session": opened.session, "time_range": "2018"}, ctx=ctx)
-    assert dated.ok and dated.result["spatial_coverage"]
-    assert dated.result["coverage"] is not spatial_neighbor
-    assert len(requests) == 1
+    if spatial_neighbor:
+        # The mock resolves the new point to A again. B's history is unverified.
+        assert dated.error_code == "panorama_metadata_unavailable"
+        assert len(requests) == 2
+    else:
+        assert dated.ok and dated.result["spatial_coverage"] and dated.result["coverage"]
+        assert len(requests) == 1
+
+
+def test_google_navigation_loads_the_current_panorama_links_at_each_hop(monkeypatch):
+    points = [139.7005, 139.7007, 139.7009]
+    calls = []
+
+    def lookup(url, *, data, **kwargs):
+        _, _, _, lon = json.loads(data)[1][0]
+        index = points.index(lon)
+        calls.append(lon)
+        payload = _google_ok_payload()
+        body = payload[1]
+        body[1][1] = "ABC"[index] * 22
+        metadata = body[5][0]
+        metadata[1][0][3] = lon
+        links = []
+        if index < 2:
+            links.append([[None, "ABC"[index + 1] * 22], None, [[None, None, 35.6595, points[index + 1]]]])
+        metadata[3][0] = links
+        metadata[8] = []
+        return json.dumps(payload).encode()
+
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setattr("tool.streetview_query._google._http_bytes", lookup)
+    ctx = RuntimeContext()
+    opened = _call("open", inputs={"coordinates": [points[0], 35.6595], "provider": "google"}, ctx=ctx)
+    assert opened.ok
+    for expected, moved in (("B", True), ("C", True), ("C", False), ("C", False)):
+        obs = _call("navigate", inputs={"session": opened.session, "direction": "east"}, ctx=ctx)
+        assert obs.ok and obs.result["moved"] is moved
+        assert obs.result["viewpoint"]["image_id"] == expected * 22
+    assert calls == points
+
+
+def test_navigate_toward_east_uses_one_connected_link_even_if_shorter_than_requested():
+    from tool.streetview_query import _streetview as street
+
+    west = street.ImageRecord("west", lat=0, lon=-0.00018)
+    east = street.ImageRecord("east", lat=0, lon=0.00018)
+    view = street.StreetviewSession("view", "google", lat=0, lon=0, image_id="start",
+                                    neighbors=[west, east], coverage=True)
+    assert street._step_along_neighbors(view, bearing=90, step_sign=None, distance_m=30) == east
+    view.neighbors = [west]
+    assert street._step_along_neighbors(view, bearing=90, step_sign=None, distance_m=30) is None
+
+
+def test_mapillary_positive_pitch_samples_above_the_horizon():
+    from tool.streetview_query._streetview import _project_pano
+
+    panorama = Image.new("RGB", (360, 180), "blue")
+    panorama.paste("green", (0, 90, 360, 180))
+    for angle, color in [(35, (0, 0, 255)), (-35, (0, 128, 0))]:
+        view = _project_pano(panorama, heading=0, pitch=angle, fov=75, width=3, height=3)
+        assert view.getpixel((1, 1)) == color
 
 
 def test_baidu_change_time_by_area_queries_metadata_before_filtering(monkeypatch: Any) -> None:
@@ -806,6 +1251,32 @@ def test_baidu_change_time_by_area_queries_metadata_before_filtering(monkeypatch
     assert selected.ok and selected.result["spatial_coverage"] and selected.result["coverage"]
     assert selected.result["viewpoint"]["image_id"] == "previous"
     assert calls == ["qsdata", "sdata"]
+
+
+def test_baidu_navigation_from_historical_edition_fetches_its_road_links(monkeypatch):
+    from tool.streetview_query._baidu import BaiduPanoramaProvider, wgs84_to_bdmc
+
+    provider = BaiduPanoramaProvider()
+    x, y = wgs84_to_bdmc(113.67, 34.89)
+    x_east, y_east = wgs84_to_bdmc(113.6702, 34.89)
+    current = {"Date": "20241001", "TimeLine": [{"ID": "old", "Date": "20180801"}]}
+    old = {"Date": "20180801", "Links": [{"PID": "east", "X": 100*x_east, "Y": 100*y_east}]}
+    details = []
+    def serve(params, **kwargs):
+        if params["qt"] == "qsdata":
+            return {"content": {"id": "current"}}
+        details.append(params["sid"])
+        data = {"current": current, "old": old}[params["sid"]]
+        return {"content": [{"X": 100*x, "Y": 100*y, **data}]}
+
+    monkeypatch.setattr(provider, "_get_json", serve)
+    ctx = RuntimeContext(extras={"streetview_query_provider": provider})
+    opened = _call("open", inputs={"coordinates": [113.67, 34.89]}, ctx=ctx)
+    switched = _call("change_time", inputs={"session": opened.session, "time_range": "2018"}, ctx=ctx)
+    moved = _call("navigate", inputs={"session": opened.session, "direction": 90}, ctx=ctx)
+    assert switched.result["viewpoint"]["image_id"] == "old"
+    assert moved.ok and moved.result["moved"] and moved.result["viewpoint"]["image_id"] == "east"
+    assert details == ["current", "old"]
 
 
 @pytest.mark.parametrize(("operation", "options"), [
@@ -963,7 +1434,7 @@ def test_tokyo_open_uses_google_and_capture_sends_heading(monkeypatch: Any) -> N
     assert opened.result["applied"]["provider"] == "google"
     assert opened.diagnostics == {"provider": "google", "stage": "panorama_lookup"}
     assert opened.result["viewpoint"]["image_id"] == "ABCDEFGHIJKLMNOPQRSTUV"
-    assert opened.result["viewpoint"]["captured_at"] == "2019-05-01"
+    assert opened.result["viewpoint"]["captured_at"] == "2019-05"
     assert calls[0][0] == "POST"
     open_calls = len(calls)
     captured = execute(
@@ -1019,7 +1490,7 @@ def test_seoul_place_name_and_coordinates_send_same_google_lookup(monkeypatch: A
 
     def geocode(*, purpose: str, inputs: dict[str, Any], ctx: RuntimeContext) -> Observation:
         geocoded.append(inputs["query"])
-        return Observation(ok=True, result={"results": [{"location": {"lon": lon, "lat": lat}}]})
+        return Observation(ok=True, result={"results": [{"name": "Seoul City Hall", "location": {"lon": lon, "lat": lat}}]})
 
     def urlopen(request: Any, timeout: float = 0) -> _FakeHttpResponse:
         assert "SingleImageSearch" in request.full_url
@@ -1142,14 +1613,14 @@ def test_google_open_can_use_coverage_lookup_before_capture_and_resume_full_meta
     assert _call("capture", inputs=session, ctx=restored_ctx).ok
     normal_lookup_available = True
     history = _call("change_time", inputs={**session, "time_range": "2018"}, ctx=restored_ctx)
-    assert history.ok and history.result["viewpoint"]["captured_at"] == "2018-07-01"
+    assert history.ok and history.result["viewpoint"]["captured_at"] == "2018-07"
 
     full = _call("open", inputs={"coordinates": [lon, lat], "provider": "google"}, ctx=RuntimeContext())
     assert full.ok and full.result["viewpoint"]["sequence_id"] is not None
     restored_ctx = RuntimeContext()
     restore_runtime_context(full.result, restored_ctx)
     history = _call("change_time", inputs={"session": full.session, "time_range": "2018"}, ctx=restored_ctx)
-    assert history.ok and history.result["viewpoint"]["captured_at"] == "2018-07-01"
+    assert history.ok and history.result["viewpoint"]["captured_at"] == "2018-07"
 
 
 @pytest.mark.parametrize("lookup_error", ["tls_eof", "rate_limited", "tls_certificate_failed"])

@@ -6,17 +6,20 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageOps, ImageStat
+from PIL.ExifTags import Base
+from shapely.geometry import LineString, box
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.image_edit._transform import (
     RegionError,
     _check_pixel_count,
+    _coordinate_space,
     _named_regions,
     _parse_region,
     _try_json,
 )
-from tool.runtime.image_store import ImageResolveError, resolve_image_ref
+from tool.runtime.image_store import ImageResolveError, resolve_image_ref, to_display_depth, to_opaque_rgb
 from tool.runtime.file_io import retry_file_busy
 
 _MEASUREMENTS = frozenset({"distance", "angle", "ratio", "area", "color"})
@@ -100,9 +103,16 @@ def execute_measure(
 
     try:
         with retry_file_busy(Image.open, source_path) as opened:
-            width, height = opened.size
-            _check_pixel_count((width, height), ctx, "max_input_image_pixels")
-            rgb = opened.convert("RGB") if measurement == "color" else None
+            _check_pixel_count(opened.size, ctx, "max_input_image_pixels")
+            rgb = None
+            if measurement == "color":
+                with ImageOps.exif_transpose(to_display_depth(opened)) as displayed:
+                    width, height = displayed.size
+                    rgb = to_opaque_rgb(displayed)
+            else:
+                width, height = opened.size
+                if opened.getexif().get(Base.Orientation) in (5, 6, 7, 8):
+                    width, height = height, width
     except RegionError as exc:
         return _fail(str(exc), exc.error_code)
     except OSError as exc:
@@ -120,12 +130,11 @@ def execute_measure(
         parsed_ref = _parse_reference(
             inputs.get("reference"), width, height, ctx, top_axis
         )
-        axis = parsed_ref.scale.axis if parsed_ref.scale is not None else top_axis
         return _compute(
             measurement=measurement,
             geoms=geoms,
             parsed_ref=parsed_ref,
-            axis=axis,
+            axis=top_axis,
             rgb=rgb,
             width=width,
             height=height,
@@ -157,7 +166,7 @@ def _compute(
     if measurement == "angle":
         return _measure_angle(geoms, comparison, parsed_ref, applied)
     if measurement == "ratio":
-        return _measure_ratio(geoms, comparison, axis, applied)
+        return _measure_ratio(geoms, parsed_ref, axis, applied)
     if measurement == "area":
         return _measure_area(geoms, parsed_ref, applied, assumptions)
     return _measure_distance(geoms, parsed_ref, axis, applied, assumptions)
@@ -210,16 +219,17 @@ def _measure_area(
 
 def _measure_ratio(
     geoms: list[Geom],
-    comparison: Geom | None,
+    parsed_ref: ParsedReference,
     axis: Axis | None,
     applied: dict[str, Any],
 ) -> Observation:
     pieces = list(geoms)
-    if comparison is not None:
-        pieces.append(comparison)
+    if parsed_ref.geom is not None:
+        pieces.append(parsed_ref.geom)
     if len(pieces) == 2:
         first, method_a, components_a = _pixel_length(pieces[0], axis)
-        second, method_b, components_b = _pixel_length(pieces[1], axis)
+        reference_axis = parsed_ref.scale.axis if parsed_ref.scale is not None else axis
+        second, method_b, components_b = _pixel_length(pieces[1], reference_axis)
         if second == 0:
             raise RegionError("比较段像素长度为 0，无法计算比例", "invalid_region")
         value = first / second
@@ -537,11 +547,13 @@ def _parse_one_geom(
     ctx: RuntimeContext | None,
 ) -> Geom:
     value = _unwrap_region_value(raw, ctx)
-    if _is_segment_like(value):
-        return _parse_segment(value, width, height)
-    if _is_box_like(value) and _is_degenerate_box(value):
-        return _parse_segment(_box_as_segment_points(value), width, height)
-    return BoxGeom(_parse_region(value, width, height, ctx))
+    if _is_degenerate_box(value):
+        segment = _box_as_segment_points(value)
+    elif _is_segment_like(value):
+        segment = value
+    else:
+        return BoxGeom(_parse_region(value, width, height, ctx))
+    return _parse_segment(segment, width, height, _coordinate_space(value))
 
 
 def _unwrap_region_value(raw: Any, ctx: RuntimeContext | None) -> Any:
@@ -557,15 +569,23 @@ def _unwrap_region_value(raw: Any, ctx: RuntimeContext | None) -> Any:
     return named
 
 
-def _parse_segment(raw: Any, width: int, height: int) -> SegmentGeom:
+def _parse_segment(raw: Any, width: int, height: int, coordinate_space: str) -> SegmentGeom:
     points = _segment_points(raw)
     if points is None:
         raise RegionError("线段必须是 [[x,y],[x,y]] 或等价对象", "invalid_region")
     (x1, y1), (x2, y2) = points
-    if _looks_normalized_points(points):
+    if coordinate_space == "normalized" or (coordinate_space == "auto" and _looks_normalized_points(points)):
         x1, y1, x2, y2 = x1 * width, y1 * height, x2 * width, y2 * height
-    p1 = (_clamp_int(x1, width), _clamp_int(y1, height))
-    p2 = (_clamp_int(x2, width), _clamp_int(y2, height))
+    if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
+        raise RegionError("线段坐标必须为有限数值", "invalid_region")
+    # Clip the segment itself before snapping its ends to the pixel grid.
+    if not (0 <= x1 <= width and 0 <= x2 <= width and 0 <= y1 <= height and 0 <= y2 <= height):
+        clipped = LineString([(x1, y1), (x2, y2)]).intersection(box(0, 0, width, height))
+        if clipped.is_empty or clipped.geom_type != "LineString":
+            raise RegionError("线段在图片范围内没有可测长度", "invalid_region")
+        (x1, y1), (x2, y2) = clipped.coords
+    p1 = (round(x1), round(y1))
+    p2 = (round(x2), round(y2))
     if p1 == p2:
         raise RegionError("线段长度为 0", "invalid_region")
     return SegmentGeom(p1, p2)
@@ -730,10 +750,6 @@ def _serialize_geom(geom: Geom) -> list[Any]:
 
 def _looks_normalized_points(points: tuple[tuple[float, float], tuple[float, float]]) -> bool:
     return all(0.0 <= coord <= 1.0 for point in points for coord in point)
-
-
-def _clamp_int(value: float, limit: int) -> int:
-    return max(0, min(limit, int(round(value))))
 
 
 def _clamp_channel(value: float) -> int:

@@ -7,13 +7,17 @@ import math
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from pyproj import Geod, Transformer
+from pyproj.exceptions import ProjError
 
+from tool._crs import is_gcj02, is_wgs84, normalize_crs_tag
+from tool._local_geometry import CoordinateTransformError, wgs84_xy
+from tool._dem import ElevationUnitError, read_elevations, sample_elevation
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.file_io import retry_file_busy
 from tool.runtime.result_store import resolve_result
@@ -125,39 +129,24 @@ class GridTerrainSampler:
     nodata: float | None = None
     to_raster: Callable[[float, float], tuple[float, float]] | None = None
 
+    def __post_init__(self) -> None:
+        if self.to_raster is None and normalize_crs_tag(self.crs) != _CRS_WGS84:
+            try:
+                self.to_raster = Transformer.from_crs("EPSG:4326", self.crs, always_xy=True).transform
+            except ProjError as exc:
+                raise SightlineInputError(f"无法解析地形栅格的坐标系 {self.crs}", "invalid_input") from exc
+
+    def pixel_coordinates(self, lon: float, lat: float) -> tuple[float, float]:
+        x, y = (lon, lat) if self.to_raster is None else self.to_raster(lon, lat)
+        if not math.isfinite(x) or not math.isfinite(y):
+            raise EngineUnavailableError("视线点无法投影到地形栅格")
+        return _world_to_pixel(self.transform, x, y)
+
     def sample(self, lon: float, lat: float) -> float | None:
         """双线性采样；越界或 nodata 返回 None。"""
 
-        x, y = (lon, lat) if self.to_raster is None else self.to_raster(lon, lat)
-        col, row = _world_to_pixel(self.transform, x, y)
-        rows, cols = self.values.shape
-        if col < 0.0 or row < 0.0 or col > cols or row > rows:
-            return None
-        if cols == 1 or rows == 1:
-            c_i = min(max(int(col), 0), cols - 1)
-            r_i = min(max(int(row), 0), rows - 1)
-            return _finite_elev(self.values[r_i, c_i], self.nodata)
-        c_f = col - 0.5
-        r_f = row - 0.5
-        c0 = int(math.floor(c_f))
-        r0 = int(math.floor(r_f))
-        c1 = c0 + 1
-        r1 = r0 + 1
-        if c0 < 0 or r0 < 0 or c1 >= cols or r1 >= rows:
-            c_i = min(max(int(math.floor(col)), 0), cols - 1)
-            r_i = min(max(int(math.floor(row)), 0), rows - 1)
-            return _finite_elev(self.values[r_i, c_i], self.nodata)
-        dc = c_f - c0
-        dr = r_f - r0
-        v00 = _finite_elev(self.values[r0, c0], self.nodata)
-        v10 = _finite_elev(self.values[r0, c1], self.nodata)
-        v01 = _finite_elev(self.values[r1, c0], self.nodata)
-        v11 = _finite_elev(self.values[r1, c1], self.nodata)
-        if v00 is None or v10 is None or v01 is None or v11 is None:
-            return None
-        top = v00 * (1.0 - dc) + v10 * dc
-        bottom = v01 * (1.0 - dc) + v11 * dc
-        return top * (1.0 - dr) + bottom * dr
+        col, row = self.pixel_coordinates(lon, lat)
+        return sample_elevation(self.values, col, row, self.nodata)
 
     def resolution_m(self) -> float:
         """由仿射与纬度估算像元米制边长。"""
@@ -221,7 +210,8 @@ def execute_sightline(
             "observer": _point_applied(observer, sampler),
             "target": _point_applied(target, sampler),
             "through_points": [_point_applied(item, sampler) for item in through],
-            "sample_step_m": 0.5 * sampler.resolution_m(),
+            "sample_step_m": max((b.distance_m - a.distance_m for segment in segments
+                                  for a, b in zip(segment, segment[1:])), default=0.0),
             "sample_count": len(path),
             "curvature": curvature,
             "curvature_k": curvature_k if curvature else None,
@@ -251,10 +241,34 @@ def execute_sightline(
                 "assumptions": _assumptions(kind=kind, curvature=curvature),
             }
         )
+    except CoordinateTransformError as exc:
+        return _fail(str(exc), "invalid_input")
     except SightlineInputError as exc:
         return _fail(str(exc), exc.error_code)
     except EngineUnavailableError as exc:
         return _fail(str(exc), exc.error_code)
+
+
+def _segment_coordinates(start: SightPoint, end: SightPoint, sampler: TerrainSampler,
+                         distance_m: float) -> list[tuple[float, float]]:
+    if isinstance(sampler, GridTerrainSampler):
+        intervals = 2
+    else:
+        intervals = max(2, math.ceil(distance_m / max(0.5 * sampler.resolution_m(), 1.0)))
+    while intervals + 1 <= _MAX_SAMPLES:
+        coords = [(start.lon, start.lat), *_GEOD.npts(start.lon, start.lat, end.lon, end.lat,
+                                                      intervals - 1), (end.lon, end.lat)]
+        if not isinstance(sampler, GridTerrainSampler):
+            return coords
+        # Resolve the ground track in actual pixel coordinates, including shear and CRS.
+        pixels = np.array([sampler.pixel_coordinates(lon, lat) for lon, lat in coords])
+        gap = float(np.max(np.abs(np.diff(pixels, axis=0))))
+        if not math.isfinite(gap):
+            raise EngineUnavailableError("视线点无法投影到地形栅格")
+        if gap <= 0.5 + 1e-9:
+            return coords
+        intervals = math.ceil(intervals * gap * 2)
+    raise EngineUnavailableError("视线跨度超过地形采样上限，无法可靠判断遮挡")
 
 
 def _sample_segment(
@@ -266,7 +280,7 @@ def _sample_segment(
     curvature_k: float,
     distance_offset_m: float,
 ) -> tuple[list[SamplePoint], float]:
-    az12, _az21, dist_m = _GEOD.inv(start.lon, start.lat, end.lon, end.lat)
+    _, _, dist_m = _GEOD.inv(start.lon, start.lat, end.lon, end.lat)
     dist_m = float(dist_m)
     z_start = _absolute_z(start, sampler, field="视线起点")
     z_end = _absolute_z(end, sampler, field="视线终点")
@@ -279,16 +293,7 @@ def _sample_segment(
             los_m=z_start,
         )
         return [sample], 0.0
-    step_m = max(0.5 * sampler.resolution_m(), 1.0)
-    n_seg = max(2, int(math.ceil(dist_m / step_m)))
-    n_pts = min(n_seg + 1, _MAX_SAMPLES)
-    intermediates = n_pts - 2
-    coords: list[tuple[float, float]] = [(start.lon, start.lat)]
-    if intermediates > 0:
-        mids = _GEOD.npts(start.lon, start.lat, end.lon, end.lat, intermediates)
-        coords.extend((float(lon), float(lat)) for lon, lat in mids)
-    coords.append((end.lon, end.lat))
-    del az12
+    coords = _segment_coordinates(start, end, sampler, dist_m)
     samples: list[SamplePoint] = []
     for index, (lon, lat) in enumerate(coords):
         if index == 0:
@@ -455,15 +460,16 @@ def _parse_through_points(raw: Any, ctx: RuntimeContext | None) -> list[SightPoi
             points.append(parsed)
         return points
     if isinstance(resolved, dict):
+        crs = _crs_of(resolved) or _CRS_WGS84
         geom_type = resolved.get("type")
         if geom_type == "MultiPoint":
             coords = resolved.get("coordinates")
             if isinstance(coords, list):
-                return [_require_parsed_point(item, field="through_points") for item in coords]
+                return [_require_parsed_point(item, field="through_points", crs=crs) for item in coords]
         if geom_type == "LineString":
             coords = resolved.get("coordinates")
             if isinstance(coords, list):
-                return [_require_parsed_point(item, field="through_points") for item in coords]
+                return [_require_parsed_point(item, field="through_points", crs=crs) for item in coords]
         if geom_type in {"Polygon", "MultiPolygon"}:
             raise SightlineInputError(
                 "through_points 不能是面几何，区域可视域本阶段未实现",
@@ -471,26 +477,27 @@ def _parse_through_points(raw: Any, ctx: RuntimeContext | None) -> list[SightPoi
             )
         nested = resolved.get("points") or resolved.get("coordinates")
         if isinstance(nested, list) and nested and not _is_coord_pair(nested):
-            return [_require_parsed_point(item, field="through_points") for item in nested]
+            return [_require_parsed_point(item, field="through_points", crs=crs) for item in nested]
     if _looks_like_place_name(raw) or _looks_like_place_name(resolved):
         raise SightlineInputError("through_points 必须是真实坐标，不能用地名替代", "invalid_input")
     raise SightlineInputError("through_points 无法解析为坐标点", "invalid_input")
 
 
-def _require_parsed_point(raw: Any, *, field: str) -> SightPoint:
-    point = _parse_sight_point(raw)
+def _require_parsed_point(raw: Any, *, field: str, crs: str) -> SightPoint:
+    point = _parse_sight_point(raw, crs)
     if point is None:
         raise SightlineInputError(f"{field} 必须是真实坐标点", "invalid_input")
     return point
 
 
-def _parse_sight_point(raw: Any) -> SightPoint | None:
+def _parse_sight_point(raw: Any, crs: str = _CRS_WGS84) -> SightPoint | None:
     if isinstance(raw, SightPoint):
-        return raw
+        lon, lat = wgs84_xy(raw.lon, raw.lat, raw.crs)
+        return replace(raw, lon=lon, lat=lat, crs=_CRS_WGS84)
     if isinstance(raw, str):
         raw = _maybe_json(raw.strip())
         if isinstance(raw, str):
-            return _parse_coordinate_query(raw)
+            return _parse_coordinate_query(raw, crs)
     if isinstance(raw, (list, tuple)):
         if len(raw) < 2 or any(isinstance(item, (list, dict)) for item in raw[:2]):
             return None
@@ -499,68 +506,37 @@ def _parse_sight_point(raw: Any) -> SightPoint | None:
         if first is None or second is None:
             return None
         height = _as_float(raw[2]) if len(raw) >= 3 else None
-        pair = _point_from_pair(first, second)
+        pair = _point_from_pair(first, second, crs=crs)
         if pair is None:
             return None
         return SightPoint(lon=pair.lon, lat=pair.lat, height_m=height, crs=pair.crs)
     if not isinstance(raw, dict):
         return None
-    crs = _crs_of(raw) or _CRS_WGS84
+    crs = _crs_of(raw) or crs
     height = _first_float(raw, ("height_m", "observer_height_m", "offset_m", "agl_m"))
     elevation = _first_float(raw, ("elevation_m", "altitude_m", "elev_m", "z_m", "z"))
     lat = _as_float(raw.get("lat", raw.get("latitude")))
     lon = _as_float(raw.get("lon", raw.get("lng", raw.get("longitude"))))
+    if lat is not None and lon is not None:
+        lon, lat = wgs84_xy(lon, lat, crs)
+        return SightPoint(lon=lon, lat=lat, height_m=height, elevation_m=elevation)
     nested = raw.get("location")
-    if isinstance(nested, dict) and (lat is None or lon is None):
-        nested_point = _parse_sight_point(nested)
-        if nested_point is not None:
-            return SightPoint(
-                lon=nested_point.lon,
-                lat=nested_point.lat,
-                height_m=height if height is not None else nested_point.height_m,
-                elevation_m=elevation if elevation is not None else nested_point.elevation_m,
-                crs=_crs_of(nested) or nested_point.crs,
-            )
-    elif isinstance(nested, (list, tuple, str)) and (lat is None or lon is None):
-        nested_point = _parse_sight_point(nested)
-        if nested_point is not None:
-            return SightPoint(
-                lon=nested_point.lon,
-                lat=nested_point.lat,
-                height_m=height if height is not None else nested_point.height_m,
-                elevation_m=elevation if elevation is not None else nested_point.elevation_m,
-                crs=crs,
-            )
-    geom = raw.get("geometry")
-    if isinstance(geom, dict) and geom.get("type") == "Point" and (lat is None or lon is None):
-        nested_point = _parse_sight_point(geom.get("coordinates"))
-        if nested_point is not None:
-            return SightPoint(
-                lon=nested_point.lon,
-                lat=nested_point.lat,
-                height_m=height,
-                elevation_m=elevation,
-                crs=_crs_of(geom) or crs,
-            )
-    if lat is None or lon is None:
-        coords = raw.get("coordinates")
-        if isinstance(coords, (list, tuple)):
-            nested_point = _parse_sight_point(coords)
-            if nested_point is not None:
-                return SightPoint(
-                    lon=nested_point.lon,
-                    lat=nested_point.lat,
-                    height_m=height if height is not None else nested_point.height_m,
-                    elevation_m=elevation,
-                    crs=crs,
-                )
+    if nested is None:
+        geom = raw.get("geometry")
+        if isinstance(geom, dict) and geom.get("type") == "Point":
+            nested = geom
+        else:
+            nested = raw.get("coordinates")
+    if nested is None:
         return None
-    if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
+    point = _parse_sight_point(nested, crs)
+    if point is None:
         return None
-    return SightPoint(lon=lon, lat=lat, height_m=height, elevation_m=elevation, crs=crs)
+    return replace(point, height_m=height if height is not None else point.height_m,
+                   elevation_m=elevation if elevation is not None else point.elevation_m)
 
 
-def _parse_coordinate_query(raw: str) -> SightPoint | None:
+def _parse_coordinate_query(raw: str, crs: str = _CRS_WGS84) -> SightPoint | None:
     text = raw.strip()
     if not text or text == _PREVIOUS:
         return None
@@ -572,13 +548,16 @@ def _parse_coordinate_query(raw: str) -> SightPoint | None:
     if first is None or second is None:
         return None
     height = _as_float(parts[2]) if len(parts) == 3 else None
-    pair = _point_from_pair(first, second)
+    pair = _point_from_pair(first, second, crs=crs)
     if pair is None:
         return None
     return SightPoint(lon=pair.lon, lat=pair.lat, height_m=height, crs=pair.crs)
 
 
 def _point_from_pair(first: float, second: float, *, crs: str = _CRS_WGS84) -> SightPoint | None:
+    if not is_wgs84(crs) and not is_gcj02(crs):
+        lon, lat = wgs84_xy(first, second, crs)
+        return SightPoint(lon=lon, lat=lat)
     if abs(first) > 90.0 and abs(second) <= 90.0:
         lon, lat = first, second
     elif abs(second) > 90.0 and abs(first) <= 90.0:
@@ -587,21 +566,20 @@ def _point_from_pair(first: float, second: float, *, crs: str = _CRS_WGS84) -> S
         lon, lat = first, second
     if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
         return None
-    return SightPoint(lon=lon, lat=lat, crs=crs)
+    lon, lat = wgs84_xy(lon, lat, crs)
+    return SightPoint(lon=lon, lat=lat)
 
 
 def _resolve_sampler(
     raw: Any,
     ctx: RuntimeContext | None,
 ) -> tuple[TerrainSampler, str]:
-    injected = None
-    if ctx is not None:
-        injected = ctx.extras.get("visibility_terrain")
-        if injected is None:
-            injected = ctx.extras.get("terrain_analysis_dem")
-    if injected is not None:
-        return _sampler_from_shared(injected)
     if raw is None or raw == "":
+        if ctx is not None:
+            for key in ("visibility_terrain", "terrain_analysis_dem"):
+                cached = ctx.extras.get(key)
+                if cached is not None:
+                    return _sampler_from_shared(cached)
         raise SightlineInputError("缺少必填输入 terrain", "missing_input")
     resolved = _resolve_ref(raw, ctx, field="terrain")
     if isinstance(resolved, str):
@@ -700,32 +678,18 @@ def _load_geotiff(path: Path, *, kind: str) -> GridTerrainSampler:
         raise EngineUnavailableError("读取 GeoTIFF 需要 rasterio", "engine_unavailable") from exc
     try:
         with retry_file_busy(rasterio.open, path) as src:
-            values = np.asarray(src.read(1), dtype=float)
+            values = read_elevations(src)
             affine: Affine = src.transform
-            nodata = src.nodata
             src_crs = src.crs
+    except ElevationUnitError as exc:
+        raise EngineUnavailableError(str(exc)) from exc
     except Exception as exc:
         raise EngineUnavailableError(f"无法读取地形栅格: {path}", "engine_unavailable") from exc
-    to_raster: Callable[[float, float], tuple[float, float]] | None = None
-    crs_label = _CRS_WGS84
-    if src_crs is not None and not src_crs.is_geographic:
-        transformer = Transformer.from_crs("EPSG:4326", src_crs, always_xy=True)
-
-        def _project(lon: float, lat: float) -> tuple[float, float]:
-            east, north = transformer.transform(lon, lat)
-            return float(east), float(north)
-
-        to_raster = _project
-        crs_label = str(src_crs)
-    elif src_crs is not None:
-        crs_label = str(src_crs)
     return GridTerrainSampler(
         values=values,
         transform=(float(affine.a), float(affine.b), float(affine.c), float(affine.d), float(affine.e), float(affine.f)),
         kind=_normalize_kind(kind),
-        crs=crs_label.lower() if crs_label else _CRS_WGS84,
-        nodata=float(nodata) if nodata is not None else None,
-        to_raster=to_raster,
+        crs=_crs_label(str(src_crs)) if src_crs is not None else _CRS_WGS84,
     )
 
 
@@ -884,15 +848,15 @@ def _result_crs(tags: list[str]) -> str:
 
 def _crs_of(raw: dict[str, Any]) -> str | None:
     value = raw.get("crs", raw.get("datum"))
-    if isinstance(value, str) and value.strip():
-        return value.strip().lower()
     if isinstance(value, dict):
-        name = value.get("properties", value) if isinstance(value.get("properties"), dict) else value
-        if isinstance(name, dict):
-            text = name.get("name", name.get("code"))
-            if isinstance(text, str) and text.strip():
-                return text.strip().lower()
-    return None
+        fields = value["properties"] if isinstance(value.get("properties"), dict) else value
+        value = fields.get("name", fields.get("code"))
+    return _crs_label(str(value).strip()) if isinstance(value, (str, int)) and str(value).strip() else None
+
+
+def _crs_label(text: str) -> str:
+    # Preserve case-sensitive PROJ parameters and WKT definitions.
+    return text.lower() if re.fullmatch(r"[\w:. -]+", text) else text
 
 
 def _resolve_ref(raw: Any, ctx: RuntimeContext | None, *, field: str) -> Any:
@@ -913,18 +877,6 @@ def _unwrap_previous(raw: Any) -> Any:
     ):
         return raw["result"]
     return raw
-
-
-def _finite_elev(value: Any, nodata: float | None) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(number):
-        return None
-    if nodata is not None and math.isclose(number, nodata, rel_tol=0.0, abs_tol=1e-6):
-        return None
-    return number
 
 
 def _first_float(raw: dict[str, Any], keys: tuple[str, ...]) -> float | None:

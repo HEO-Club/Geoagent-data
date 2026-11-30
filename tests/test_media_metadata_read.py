@@ -39,6 +39,7 @@ def _jpeg_with_exif(
     make: str = "TestMake",
     model: str = "TestModel",
     gps: bool = True,
+    altitude_ref: int | None = 0,
 ) -> Path:
     image = Image.new("RGB", (32, 24), (12, 34, 56))
     exif = Image.Exif()
@@ -62,7 +63,8 @@ def _jpeg_with_exif(
             IFDRational(24, 1),
             IFDRational(0, 1),
         )
-        gps_ifd[GPS.GPSAltitudeRef] = 0
+        if altitude_ref is not None:
+            gps_ifd[GPS.GPSAltitudeRef] = altitude_ref
         gps_ifd[GPS.GPSAltitude] = IFDRational(50, 1)
     image.save(path, format="JPEG", exif=exif)
     return path
@@ -138,6 +140,15 @@ def _by_name(fields: list[dict[str, Any]], name: str) -> dict[str, Any]:
     return matched[0]
 
 
+@pytest.mark.parametrize("ref, expected", [(0, 50), (1, -50), (2, 50), (3, -50), (None, 50), (4, None)])
+def test_exif_altitude_sign(tmp_path: Path, ref: int | None, expected: int | None) -> None:
+    source = _jpeg_with_exif(tmp_path / "height.jpg", altitude_ref=ref)
+    receipt = _exif(tmp_path, source=source, inputs={"fields": ["gps_altitude"]})
+    assert receipt.ok
+    assert receipt.result["gps"]["altitude"] == expected
+    assert _by_name(receipt.result["fields"], "gps_altitude")["value"] == expected
+
+
 def test_exif_datetime_and_gps(tmp_path: Path) -> None:
     source = _jpeg_with_exif(tmp_path / "geo.jpg")
     observation = _exif(tmp_path, source=source)
@@ -175,6 +186,43 @@ def test_png_without_exif_does_not_fallback_to_mtime(tmp_path: Path) -> None:
     assert times["file_mtime"]["value"] != times["datetime_original"]["value"]
     assert "datetime_original" in observation.result["missing"]
     assert observation.result["gps"]["present"] is False
+    assert observation.result["gps"]["status"] == "absent"
+    assert observation.result["gps"]["raw"] == {}
+
+
+@pytest.mark.parametrize(("lat_ref", "lon_ref", "lat_dms", "lon_dms", "lat", "lon"), [
+    (None, None, (22, 0, 0), (43, 0, 0), None, None),
+    ("E", "N", (22, 0, 0), (43, 0, 0), None, None),
+    ("S", "W", (22, 30, 0), (43, 0, 0), -22.5, -43),
+    ("N", "E", (90, 0, 1), (180, 1, 0), None, None),
+    ("N", "E", (22, 60, 0), (43, 0, 60), None, None),
+    (None, "E", (22, 0, 0), (180, 0, 0), None, 180),
+])
+def test_gps_requires_valid_dms_and_axis_reference(tmp_path, lat_ref, lon_ref, lat_dms, lon_dms, lat, lon):
+    path = tmp_path / "coordinates.jpg"
+    exif = Image.Exif()
+    gps = {
+        GPS.GPSLatitude: tuple(IFDRational(x, 1) for x in lat_dms),
+        GPS.GPSLongitude: tuple(IFDRational(x, 1) for x in lon_dms),
+    }
+    if lat_ref:
+        gps[GPS.GPSLatitudeRef] = lat_ref
+    if lon_ref:
+        gps[GPS.GPSLongitudeRef] = lon_ref
+    exif[IFD.GPSInfo] = gps
+    Image.new("RGB", (10, 10)).save(path, exif=exif)
+    result = _exif(tmp_path, source=path).result
+    assert result["gps"]["present"] == (lat is not None and lon is not None)
+    assert result["gps"]["status"] == ("complete" if result["gps"]["present"] else "incomplete")
+    raw = {"GPSLatitude": list(lat_dms), "GPSLongitude": list(lon_dms)}
+    if lat_ref:
+        raw["GPSLatitudeRef"] = lat_ref
+    if lon_ref:
+        raw["GPSLongitudeRef"] = lon_ref
+    assert result["gps"]["raw"] == raw
+    assert result["gps"]["latitude"] == lat and result["gps"]["longitude"] == lon
+    assert ("gps_latitude" in result["missing"]) == (lat is None)
+    assert ("gps_longitude" in result["missing"]) == (lon is None)
 
 
 def test_fields_filter_and_unknown_ignored(tmp_path: Path) -> None:

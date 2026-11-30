@@ -96,11 +96,10 @@ class BaiduPanoramaProvider:
             raise EngineUnavailableError("百度全景详情回执无法解析")
         record = _record_from_sdata(rows[0], panoid=token)
         self._cache[token] = record
-        for neighbor in record.get("neighbors") or []:
-            if isinstance(neighbor, dict) and neighbor.get("id"):
-                nid = str(neighbor["id"])
-                self._cache.setdefault(nid, dict(neighbor))
         return dict(record)
+
+    def resolve_opened_panorama(self, image_id: str, lat: float, lon: float) -> dict[str, Any]:
+        return self.get_image(image_id)
 
     def list_sequence(self, sequence_id: str) -> list[str]:
         record = self._cache.get(sequence_id.strip())
@@ -172,28 +171,28 @@ def _record_from_sdata(raw: dict[str, Any], *, panoid: str) -> dict[str, Any]:
     lon, lat = bdmc_to_wgs84(x, y) if x is not None and y is not None else (None, None)
     neighbors: list[dict[str, Any]] = []
     seen: set[str] = {panoid}
+    # Links describes the exits into other road segments. Roads.Panos
+    # describes positions along the current segment, which can contain only this view.
+    exits = [p for p in raw.get("Links") or [] if isinstance(p, dict)]
     for road in raw.get("Roads") or []:
-        if not isinstance(road, dict):
+        if not isinstance(road, dict) or road.get("IsCurrent") in (0, "0"):
             continue
-        for pano in road.get("Panos") or []:
-            if not isinstance(pano, dict):
-                continue
-            pid = str(pano.get("PID") or pano.get("id") or "").strip()
-            if not pid or pid in seen:
-                continue
-            seen.add(pid)
-            px = _scaled_meters(pano.get("X", pano.get("x")))
-            py = _scaled_meters(pano.get("Y", pano.get("y")))
-            nlon, nlat = bdmc_to_wgs84(px, py) if px is not None and py is not None else (None, None)
-            neighbors.append(
-                {
-                    "id": pid,
-                    "lat": nlat,
-                    "lon": nlon,
-                    "is_pano": True,
-                    "sequence": panoid,
-                }
-            )
+        panos = [p for p in road.get("Panos") or [] if isinstance(p, dict)]
+        if all(isinstance(p.get("Order"), int) for p in panos):
+            panos.sort(key=lambda p: p["Order"])
+        current = next((i for i, p in enumerate(panos) if (p.get("PID") or p.get("id")) == panoid), None)
+        exits.extend(panos if current is None else panos[max(0, current - 1):current + 2])
+    for pano in exits:
+        pid = str(pano.get("PID") or pano.get("id") or "").strip()
+        if not pid or pid in seen:
+            continue
+        px = _scaled_meters(pano.get("X", pano.get("x")))
+        py = _scaled_meters(pano.get("Y", pano.get("y")))
+        if px is None or py is None:
+            continue
+        seen.add(pid)
+        nlon, nlat = bdmc_to_wgs84(px, py)
+        neighbors.append({"id": pid, "lat": nlat, "lon": nlon, "is_pano": True, "sequence": panoid})
     history: list[dict[str, Any]] = []
     for item in raw.get("TimeLine") or []:
         if not isinstance(item, dict):

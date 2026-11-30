@@ -108,6 +108,81 @@ def test_remote_image_link_returns_local_input_guidance():
     assert "pictures.example" not in obs.error and "test-signature" not in obs.error
 
 
+@pytest.mark.parametrize(("operation", "fmt"), [("crop", "jpeg"), ("zoom", "webp")])
+def test_encoded_artifact_matches_requested_output_format(tmp_path, operation, fmt):
+    source = _gradient(tmp_path / "source.png")
+    ctx = RuntimeContext(extras={"artifact_dir": str(tmp_path / "out")})
+    args = {"image": str(source), "region": [0, 0, 10, 10], "output_format": fmt}
+    obs = execute("image_edit", operation, purpose="按指定格式保存", inputs=args, ctx=ctx)
+    assert obs.ok and obs.result["applied"]["output_format"] == fmt
+    with Image.open(obs.artifacts["image_path"]) as image:
+        assert image.format == fmt.upper()
+    args["output_format"] = "unsupported"
+    invalid = execute("image_edit", operation, purpose="检查格式错误", inputs=args, ctx=ctx)
+    assert not invalid.ok and invalid.error_code == "invalid_output_format"
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "RGB"])
+def test_crop_jpeg_hides_source_values_under_transparency(tmp_path, mode):
+    image = Image.new(mode, (32, 16), "white")
+    if mode == "RGBA":
+        image.paste((255, 0, 0, 0), (0, 0, 16, 16))
+    else:
+        image.paste((255, 0, 0), (0, 0, 16, 16))
+        image.info["transparency"] = (255, 0, 0)
+    source = tmp_path / "transparent.png"
+    image.save(source)
+    obs = execute("image_edit", "crop", purpose="核对 JPEG 颜色",
+                  inputs={"image": str(source), "region": [0, 0, 32, 16], "output_format": "jpeg"},
+                  ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path / "out")}))
+    assert obs.ok, obs.error
+    with Image.open(obs.artifacts["image_path"]) as derived:
+        assert derived.getpixel((8, 8)) == pytest.approx((128, 128, 128), abs=2)
+        assert derived.getpixel((24, 8)) == pytest.approx((255, 255, 255), abs=2)
+
+
+def test_crop_cmyk_scan_as_default_png(tmp_path):
+    source = tmp_path / "scan.jpg"
+    Image.new("CMYK", (32, 16), (0, 255, 255, 0)).save(source)
+    obs = execute("image_edit", "crop", purpose="裁剪扫描图",
+                  inputs={"image": str(source), "region": [0, 0, 16, 16]},
+                  ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path / "out")}))
+    assert obs.ok, obs.error
+    with Image.open(obs.artifacts["image_path"]) as derived:
+        assert (derived.format, derived.mode, derived.size) == ("PNG", "RGB", (16, 16))
+        assert derived.getpixel((8, 8)) == (255, 0, 0)
+
+
+def test_dimming_high_depth_grayscale_uses_the_full_sample_range(tmp_path):
+    path = tmp_path / "16bit.png"
+    Image.new("I;16", (32, 16), 32896).save(path)
+    result = execute("image_edit", "enhance", purpose="降低亮度",
+                     inputs={"image": str(path), "adjustments": {"brightness": -0.5}},
+                     ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path / "out")}))
+    assert result.ok
+    with Image.open(result.artifacts["image_path"]) as derived:
+        assert derived.getpixel((8, 8)) == 64
+    unchanged = execute("image_edit", "enhance", purpose="保留源位深",
+                        inputs={"image": str(path), "adjustments": {"brightness": 0}},
+                        ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path / "out")}))
+    assert unchanged.ok
+    with Image.open(unchanged.artifacts["image_path"]) as derived:
+        assert derived.getpixel((8, 8)) == 32896
+
+
+@pytest.mark.parametrize("output_format", ["png", "jpeg"])
+def test_dimming_cmyk_photo_darkens_visible_rgb(tmp_path, output_format):
+    source = tmp_path / "print.jpg"
+    Image.new("CMYK", (32, 16), (0, 255, 255, 0)).save(source)
+    obs = execute("image_edit", "enhance", purpose="降低扫描图亮度",
+                  inputs={"image": str(source), "adjustments": {"brightness": -0.5},
+                          "output_format": output_format},
+                  ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path / "out")}))
+    assert obs.ok, obs.error
+    with Image.open(obs.artifacts["image_path"]) as derived:
+        assert derived.convert("RGB").getpixel((8, 8)) == pytest.approx((127, 0, 0), abs=2)
+
+
 def test_edit_reports_output_write_error(tmp_path, monkeypatch):
     source = _gradient(tmp_path / "src.png")
 

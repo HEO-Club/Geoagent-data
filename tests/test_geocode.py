@@ -163,6 +163,24 @@ def test_forward_geocode_limits_batch_size() -> None:
     assert observation.error_code == "too_many_queries"
 
 
+def test_batch_geocode_caps_each_query_when_client_returns_extra_hits(monkeypatch) -> None:
+    client = FakeGeocodeClient()
+    search = client.search
+
+    def extra_hits(query, **kwargs):
+        first, = search(query, **kwargs)
+        return [first, {**first, "place_id": 2, "osm_id": 124}]
+
+    monkeypatch.setattr(client, "search", extra_hits)
+    observation = execute(
+        "geocode", "geocode", purpose="逐个限制候选数",
+        inputs={"query": ["市立公园", "文化广场"], "top_k": 1}, ctx=_ctx(client),
+    )
+    assert observation.ok
+    assert [call["limit"] for call in client.search_calls] == [1, 1]
+    assert [hit["input_index"] for hit in observation.result["candidates"]] == [0, 1]
+
+
 def test_forward_geocode_uses_bbox_as_bounded_viewbox() -> None:
     client = FakeGeocodeClient()
     observation = execute(
@@ -961,8 +979,15 @@ def test_injected_results_strip_forbidden_keys() -> None:
     assert observation.result["results"][0]["formatted_address"] == "河南省郑州市惠济区黄河铁路桥"
 
 
-def test_undeclared_top_k_is_ignored() -> None:
-    observation = _lookup(inputs={"top_k": "many"})
-    assert observation.ok is True
-    assert observation.result is not None
-    assert observation.result["applied"]["top_k"] == 10
+def test_top_k_limits_backend_request_and_returned_candidates() -> None:
+    provider = FakeGeocodeProvider()
+    observation = _lookup(inputs={"top_k": 1}, provider=provider)
+    assert observation.ok and observation.result["applied"]["top_k"] == 1
+    assert provider.calls[0].top_k == 1 and len(observation.result["results"]) == 1
+
+
+@pytest.mark.parametrize("limit", [0, 11, "many"])
+def test_invalid_top_k_stops_before_lookup(limit) -> None:
+    provider = FakeGeocodeProvider()
+    observation = _lookup(inputs={"top_k": limit}, provider=provider)
+    assert observation.error_code == "invalid_top_k" and not provider.calls

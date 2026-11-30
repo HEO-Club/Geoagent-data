@@ -10,12 +10,14 @@ import hashlib
 import http.client
 import json
 import re
+import ssl
 import subprocess
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
@@ -36,10 +38,13 @@ from tool._http_safety import (
 )
 from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
+from tool.media_search._results import registered_hit
 from tool.runtime.file_io import retry_file_busy
 from tool.video_frame_extract._commons_curl import (
     CommonsDownloadError,
+    _verified_addresses as verified_commons_addresses,
     commons_curl,
+    commons_https_proxy,
     fetch_commons_once,
     video_http_error_code,
 )
@@ -148,13 +153,7 @@ class FfmpegFrameExtractor:
         ]
         timeout = max(30.0, float(timestamp_sec) * 3.0 + 15.0)
         try:
-            completed = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout,
-            )
+            completed = _run_ffmpeg(command, timeout)
         except (OSError, subprocess.TimeoutExpired) as exc:
             out_path.unlink(missing_ok=True)
             raise ExtractFailedError(f"ffmpeg 抽帧失败: {exc}") from exc
@@ -187,16 +186,93 @@ class FfmpegFrameExtractor:
             str(video),
         ]
         try:
-            completed = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=30.0,
-            )
+            completed = _run_ffmpeg(command, 30.0)
         except (OSError, subprocess.TimeoutExpired):
             return None
         return _parse_duration((completed.stderr or "") + (completed.stdout or ""))
+
+
+def _check_cancelled() -> None:
+    control = current_call.get()
+    if control and (stopped := control.stop_reason()):
+        raise ExtractInputError(*stopped)
+
+
+def _run_ffmpeg(command: list[str], timeout: float) -> subprocess.CompletedProcess:
+    control = current_call.get()
+    if control is None:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    _check_cancelled()
+    deadline = time.monotonic() + timeout
+    if control.deadline is not None:
+        deadline = min(deadline, control.deadline)
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        try:
+            while True:
+                _check_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
+                except subprocess.TimeoutExpired:
+                    continue
+                _check_cancelled()
+                return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.communicate()
+
+
+@contextmanager
+def _open_commons_proxy(url: str, proxy: str, user_agent: str, timeout: float, attempt: int):
+    """Tunnel to a checked public IP. Authenticate the original HTTPS hostname inside the tunnel."""
+    import urllib3
+
+    deadline = time.monotonic() + timeout
+    addresses = sorted(verified_commons_addresses(url))
+    address = addresses[attempt % len(addresses)]
+    authority = f"[{address}]" if ":" in address else address
+    origin = urllib.parse.urlsplit(url)
+    target = origin._replace(netloc=authority).geturl()
+    try:
+        config = urllib3.util.parse_url(proxy)
+        if config.scheme not in {"http", "https"} or not config.host:
+            raise ValueError
+        proxy_headers = urllib3.make_headers(proxy_basic_auth=urllib.parse.unquote(config.auth)) if config.auth else {}
+        pool = urllib3.ProxyManager(
+            config._replace(auth=None).url, proxy_headers=proxy_headers,
+            ssl_context=ssl.create_default_context(), server_hostname=origin.hostname, assert_hostname=origin.hostname,
+            proxy_ssl_context=ssl.create_default_context() if config.scheme == "https" else None,
+        )
+    except ValueError as exc:
+        raise ExtractInputError("系统 HTTPS 代理地址无效或协议不受支持", "invalid_proxy") from exc
+    try:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        with pool.request(
+            "GET", target, headers={"Host": origin.hostname, "User-Agent": user_agent, "Accept-Encoding": "identity"},
+            timeout=urllib3.Timeout(total=seconds), redirect=False, retries=False, preload_content=False, decode_content=False,
+        ) as response:
+            yield response
+    except urllib3.exceptions.HTTPError as exc:
+        # Preserve the transport category without copying proxy URLs or credentials into receipts.
+        for cause in (getattr(exc, "original_error", None), exc.__cause__, *exc.args):
+            if isinstance(cause, (OSError, http.client.HTTPException)):
+                raise cause from exc
+        if isinstance(exc, urllib3.exceptions.TimeoutError):
+            raise TimeoutError from exc
+        if isinstance(exc, urllib3.exceptions.ProtocolError):
+            raise http.client.RemoteDisconnected from exc
+        if isinstance(exc, urllib3.exceptions.SSLError):
+            raise ssl.SSLError from exc
+        raise OSError("系统代理传输失败") from exc
+    finally:
+        pool.clear()
+
 
 class HttpVideoFetcher:
     """HTTP(S) 下载远程视频；受 ALLOW_REAL_TOOL_API 闸门约束。"""
@@ -252,6 +328,7 @@ class HttpVideoFetcher:
         if dest.is_file() and dest.stat().st_size > 0:
             return dest
 
+        proxy = commons_https_proxy(url)
         previous_error = None
         retry_commons_handshake = False
         for attempt in range(2):
@@ -260,6 +337,8 @@ class HttpVideoFetcher:
             timeout = remaining() / (2 - attempt)
             info = {"stage": "download", "endpoint_host": urllib.parse.urlsplit(url).hostname,
                     "transport_stage": "before_headers", "retry_count": attempt}
+            if proxy:
+                info["transport"] = "system_proxy"
             if previous_error is not None:
                 executable = commons_curl(url, timeout=timeout) if retry_commons_handshake else None
                 timeout = remaining()
@@ -275,17 +354,26 @@ class HttpVideoFetcher:
                     except CommonsDownloadError as exc:
                         raise ExtractInputError(str(exc), exc.error_code, diagnostics={**info, **exc.diagnostics}) from exc
             request = urllib.request.Request(url, method="GET", headers={"User-Agent": self.user_agent})
-            opener = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
-                PublicHttpRedirectHandler(validator=validate_target),
-                HeaderDeadline(min(deadline, time.monotonic() + timeout)),
-            )
             try:
-                with opener.open(request, timeout=timeout) as response:
+                if proxy:
+                    transfer = _open_commons_proxy(url, proxy, self.user_agent, timeout, attempt)
+                else:
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({}), PublicPageHTTPHandler(), PublicPageHTTPSHandler(),
+                        PublicHttpRedirectHandler(validator=validate_target),
+                        HeaderDeadline(min(deadline, time.monotonic() + timeout)),
+                    )
+                    transfer = opener.open(request, timeout=timeout)
+                with transfer as response:
                     status = getattr(response, "status", None)
                     if isinstance(status, int):
                         info["http_status"] = status
-                    validate_target(str(response.geturl() or url))
+                    if proxy and status not in (200, 206):
+                        code = video_http_error_code(status)
+                        info["transport_stage"] = "response"
+                        raise ExtractInputError(f"无法下载 Commons 原片：HTTP {status}", code)
+                    if not proxy:
+                        validate_target(str(response.geturl() or url))
                     info["transport_stage"] = "read_body"
                     content_type = str(response.headers.get("Content-Type", "")).lower()
                     if "text/html" in content_type or "application/xhtml" in content_type:
@@ -314,7 +402,7 @@ class HttpVideoFetcher:
                 if attempt == 0 and code in {"tls_eof", "remote_disconnected", "timeout"}:
                     previous_error = {**info, "error_code": code}
                     retry_commons_handshake = (
-                        info["transport_stage"] == "tls_handshake" and not getattr(request, "redirect_dict", None)
+                        not proxy and info["transport_stage"] == "tls_handshake" and not getattr(request, "redirect_dict", None)
                     )
                     continue
                 raise ExtractInputError(f"无法下载视频：{detail}", code, diagnostics=info) from exc
@@ -331,23 +419,30 @@ def execute_frame_retrieve(
 
     del purpose
     try:
+        _check_cancelled()
         video_ref = _parse_video_ref(inputs)
         timestamps = _parse_timestamps(inputs.get("timestamps"))
         view = _parse_view(inputs)
         video_path = _resolve_video(video_ref, ctx)
+        _reject_still_image(video_path)
         extractor = _resolve_extractor(ctx)
+        duration = _probe_duration(extractor, video_path)
+        _check_cancelled()
+        limit = ctx.extras.get("_video_frame_delivery_limit") if ctx else None
+        if limit is not None and sum(duration is None or t < duration for t in timestamps) > limit:
+            raise ExtractInputError(f"本次 MCP 最多交付 {limit} 帧，请将时间点分批调用", "too_many_frames")
     except ExtractInputError as exc:
         return Observation(ok=False, error=str(exc), error_code=exc.error_code, diagnostics=exc.diagnostics)
     except EngineUnavailableError as exc:
         return _fail(str(exc), exc.error_code)
 
-    duration = _probe_duration(extractor, video_path)
     artifact = _artifact_dir(ctx)
     frame_run_id = uuid4().hex
     frames: list[dict[str, Any]] = []
     image_ids: list[str] = []
     image_paths: list[str] = []
     missing: list[dict[str, Any]] = []
+    pending: list[tuple[Path, ExtractedFrame]] = []
 
     for index, timestamp_sec in enumerate(timestamps):
         if duration is not None and timestamp_sec >= duration:
@@ -361,7 +456,14 @@ def execute_frame_retrieve(
             continue
         out_path = artifact / f"frame_{frame_run_id}_{index}_{_stamp(timestamp_sec)}.jpg"
         try:
+            _check_cancelled()
             extracted = extractor.extract(video_path, timestamp_sec, out_path)
+            _check_cancelled()
+        except ExtractInputError as exc:
+            out_path.unlink(missing_ok=True)
+            for path, _ in pending:
+                path.unlink(missing_ok=True)
+            return _fail(str(exc), exc.error_code)
         except (ExtractFailedError, OSError, RuntimeError) as exc:
             out_path.unlink(missing_ok=True)
             missing.append(
@@ -380,11 +482,13 @@ def execute_frame_retrieve(
                 }
             )
             continue
+        pending.append((out_path, extracted))
+    for out_path, extracted in pending:
         image_id, stored = _register_frame(out_path, ctx)
         frames.append(
             {
                 "image_id": image_id,
-                "requested_time_sec": timestamp_sec,
+                "requested_time_sec": extracted.requested_time_sec,
                 "extracted_time_sec": extracted.extracted_time_sec,
                 "width": extracted.width,
                 "height": extracted.height,
@@ -519,26 +623,37 @@ def _resolve_video(token: str, ctx: RuntimeContext | None) -> Path:
     raise ExtractInputError(f"找不到搜索结果 {token}", "unknown_result_id")
 
 def _lookup_previous_media(result_id: str, ctx: RuntimeContext | None) -> str | None:
-    previous = ctx.previous_tool_result if ctx is not None else None
-    rows = previous.get("results") if isinstance(previous, dict) else None
-    if not isinstance(rows, list):
+    item = registered_hit(result_id, ctx)
+    if item is None:
+        # Retain support for callers supplying older, non-ms_ handles in the preceding result.
+        previous = ctx.previous_tool_result if ctx is not None else None
+        rows = previous.get("results") if isinstance(previous, dict) else None
+        if not isinstance(rows, list):
+            return None
+        item = next((row for row in rows if isinstance(row, dict) and
+                     any(result_id == str(row.get(k, "")).strip() for k in ("result_id", "media_id", "video_id"))), None)
+    if item is None:
         return None
-    for item in rows:
-        if not isinstance(item, dict):
-            continue
-        identities = {
-            str(item.get("result_id", "")).strip(),
-            str(item.get("media_id", "")).strip(),
-            str(item.get("video_id", "")).strip(),
-        }
-        if result_id not in identities:
-            continue
-        for key in ("source_url", "url"):
-            raw = item.get(key)
-            if isinstance(raw, str) and raw.strip():
-                return raw.strip()
-        raise ExtractInputError(f"搜索结果 {result_id} 没有有效视频地址", "video_not_found")
-    return None
+    if item.get("media_kind") == "photo":
+        raise ExtractInputError("搜索结果是照片，抽帧需要视频文件或视频搜索结果", "invalid_media_type")
+    for key in ("source_url", "url"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    raise ExtractInputError(f"搜索结果 {result_id} 没有有效视频地址", "video_not_found")
+
+
+def _reject_still_image(path: Path) -> None:
+    # Older search handles and direct URLs may carry no media type. Inspect the file
+    # header, including when a downloaded image has been saved with a video extension.
+    try:
+        with retry_file_busy(Image.open, path, formats=("JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF")) as opened:
+            if not getattr(opened, "is_animated", False):
+                raise ExtractInputError("输入文件是静态图片，抽帧需要视频", "invalid_media_type")
+    except Image.DecompressionBombError as exc:
+        raise ExtractInputError("输入图像尺寸超出可读取范围", "invalid_media_type") from exc
+    except (OSError, SyntaxError):
+        pass  # Delegate video formats and unrecognized files to the configured decoder.
 
 def _fetch_url(url: str, ctx: RuntimeContext | None) -> Path:
     fetcher = _resolve_fetcher(ctx)
@@ -659,13 +774,18 @@ def _save_download(
     read = getattr(response, "read1", response.read)
     temporary_path = None
     total = 0
+    prefix = bytearray()
     try:
         with tempfile.NamedTemporaryFile(dir=dest.parent, suffix=".part", delete=False) as output:
             temporary_path = Path(output.name)
             while True:
                 seconds = remaining()
-                # HTTPResponse clears fp once Content-Length has been consumed.
-                sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+                # urllib3 exposes the live tunnel on its connection. A closing HTTP/1
+                # response may own the socket itself until its last byte has been read.
+                sock = getattr(getattr(response, "connection", None), "sock", None)
+                if sock is None:
+                    http_response = getattr(response, "_fp", response)
+                    sock = getattr(getattr(getattr(http_response, "fp", None), "raw", None), "_sock", None)
                 if sock is not None:
                     sock.settimeout(seconds / 2 if reserve_retry else seconds)
                 chunk = read(64 * 1024)
@@ -674,6 +794,10 @@ def _save_download(
                 total += len(chunk)
                 if total > max_bytes:
                     raise ExtractInputError("远程视频超过大小上限", "video_too_large")
+                if len(prefix) < 512:
+                    prefix.extend(chunk[:512 - len(prefix)])
+                    if prefix.lstrip().lower().startswith((b"<!doctype html", b"<html")):
+                        raise ExtractInputError("链接返回播放网页，请提供可下载视频", "unsupported_media")
                 output.write(chunk)
         remaining()
         if total < expected:

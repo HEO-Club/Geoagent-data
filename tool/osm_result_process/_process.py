@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 import os
 import re
 import tempfile
@@ -15,27 +14,28 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from shapely.geometry import box as shapely_box
 from shapely.geometry import mapping, shape
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import transform as shapely_transform
 from shapely.ops import unary_union
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool._local_geometry import unwrap_longitudes
+from tool.osm_query._way_geometry import way_geometry
 from tool.runtime.file_io import retry_file_busy
 from tool.runtime.result_store import resolve_result, store_result
+from tool.spatial_filter._filter import SpatialFilterError, _bbox_geometry, _match_spatial as _spatial_predicate, _topology_reference
 
 _OP_FILTER = "filter"
 _OP_EXPORT = "export"
 _PROVIDER_LOCAL = "local"
 _CRS_WGS84 = "wgs84"
 _REGISTRY_KEY = "osm_results"
+_SPATIAL_REGISTRY_KEY = "spatial_results"
 _SEQ_KEY = "_osm_result_seq"
 _FORMATS = frozenset({"geojson", "json", "csv", "kml", "osm_xml"})
 _ELEMENT_TYPES = frozenset({"node", "way", "relation"})
 _RESERVED_FILTER_KEYS = frozenset({"tags", "osm_type", "element_types", "dedupe"})
 _ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
-_METERS_PER_DEG_LAT = 111_320.0
 _SPATIAL_RELATIONS: dict[str, str] = {
     "within": "within",
     "inside": "within",
@@ -109,6 +109,7 @@ class ParsedSpatial:
     geometry: BaseGeometry
     distance_m: float | None
     applied: dict[str, Any]
+    longitude_center: float | None
 
 
 def execute_filter(
@@ -214,9 +215,12 @@ def _resolve_source_result(raw: Any, ctx: RuntimeContext | None) -> ParsedSource
 def _lookup_registry(result_id: str, ctx: RuntimeContext | None) -> ParsedSource:
     if ctx is None:
         raise ProcessInputError(f"source_result 引用的结果不存在: {result_id}", "missing_input")
-    registry = ctx.extras.get(_REGISTRY_KEY)
-    stored = registry.get(result_id) if isinstance(registry, dict) else None
-    if stored is None:
+    for key in (_REGISTRY_KEY, _SPATIAL_REGISTRY_KEY):
+        registry = ctx.extras.get(key)
+        if isinstance(registry, dict) and result_id in registry:
+            stored = registry[result_id]
+            break
+    else:
         stored = resolve_result(result_id, ctx)
     if stored is None:
         raise ProcessInputError(f"source_result 引用的结果不存在: {result_id}", "missing_input")
@@ -230,7 +234,9 @@ def _unwrap_source(raw: Any) -> dict[str, Any]:
         return {"elements": [_coerce_element(item) for item in raw if isinstance(item, dict)]}
     if not isinstance(raw, dict):
         raise ProcessInputError("source_result 无法解析为 OSM 结果", "invalid_input")
-    if str(raw.get("type") or "").lower() == "featurecollection":
+    if str(raw.get("type") or "").lower() == "featurecollection" or (
+        raw.get("operation") == "geometry_filter" and isinstance(raw.get("features"), list)
+    ):
         return {"elements": _elements_from_features(raw.get("features")), "data_timestamp": _timestamp_of(raw)}
     if str(raw.get("type") or "").lower() == "feature":
         element = _element_from_feature(raw)
@@ -333,7 +339,10 @@ def _coerce_element(item: dict[str, Any]) -> dict[str, Any]:
             and _as_float(point[1]) is not None
         ]
         if len(points) >= 2:
-            row["geometry"] = {"type": "LineString", "coordinates": points}
+            row["geometry"] = (
+                way_geometry(points, tags, item.get("nodes"))
+                if osm_type == "way" else {"type": "LineString", "coordinates": points}
+            )
         elif len(points) == 1:
             row["geometry"] = {"type": "Point", "coordinates": points[0]}
     if "geometry" not in row:
@@ -429,7 +438,10 @@ def _parse_spatial_filter(raw: Any) -> ParsedSpatial | None:
         raise ProcessInputError(f"不支持的空间关系: {relation_raw}", "invalid_input")
     if raw.get("geometry") is None or raw.get("geometry") == "":
         raise ProcessInputError("spatial_filter 缺少 geometry", "missing_input")
-    geometry = _parse_reference_geometry(raw.get("geometry"))
+    try:
+        geometry = _parse_reference_geometry(raw.get("geometry"))
+    except SpatialFilterError as exc:
+        raise ProcessInputError(str(exc), exc.error_code) from exc
     distance_m: float | None = None
     if relation == "near":
         distance_m = _parse_distance_m(raw.get("distance_m"))
@@ -441,7 +453,9 @@ def _parse_spatial_filter(raw: Any) -> ParsedSpatial | None:
     }
     if distance_m is not None:
         applied["distance_m"] = distance_m
-    return ParsedSpatial(relation=relation, geometry=geometry, distance_m=distance_m, applied=applied)
+    region, center = _topology_reference(geometry, relation)
+    return ParsedSpatial(relation=relation, geometry=region, distance_m=distance_m, applied=applied,
+                         longitude_center=center)
 
 
 def _parse_reference_geometry(raw: Any) -> BaseGeometry:
@@ -469,7 +483,7 @@ def _geometry_from_sequence(raw: list[Any] | tuple[Any, ...]) -> BaseGeometry:
     if len(raw) == 4 and all(_as_float(item) is not None for item in raw):
         west, south, east, north = (_as_float(item) for item in raw)
         assert west is not None and south is not None and east is not None and north is not None
-        return shapely_box(west, south, east, north)
+        return _bbox_geometry(west, south, east, north)
     if len(raw) == 2 and all(_as_float(item) is not None for item in raw):
         lon, lat = _as_float(raw[0]), _as_float(raw[1])
         assert lon is not None and lat is not None
@@ -508,7 +522,7 @@ def _geometry_from_mapping(raw: dict[str, Any]) -> BaseGeometry:
         north = _as_float(raw["north"])
         if None in (west, south, east, north):
             raise ProcessInputError("bbox 坐标无效", "invalid_input")
-        return shapely_box(west, south, east, north)
+        return _bbox_geometry(west, south, east, north)
     lat = _as_float(raw.get("lat"))
     lon = _as_float(raw.get("lon", raw.get("lng")))
     if lat is not None and lon is not None:
@@ -625,35 +639,10 @@ def _match_spatial(element: dict[str, Any], spatial: ParsedSpatial) -> bool:
         raise ProcessInputError("要素几何无法解析，无法执行空间筛选条件", "unsupported_filter") from exc
     if geom.is_empty:
         raise ProcessInputError("要素几何为空，无法执行空间筛选条件", "unsupported_filter")
-    relation = spatial.relation
-    if relation == "near":
-        assert spatial.distance_m is not None
-        origin = spatial.geometry.centroid
-        left = _to_local_meters(geom, origin.x, origin.y)
-        right = _to_local_meters(spatial.geometry, origin.x, origin.y)
-        return float(left.distance(right)) <= spatial.distance_m
-    if relation == "within":
-        return bool(geom.within(spatial.geometry))
-    if relation == "intersects":
-        return bool(geom.intersects(spatial.geometry))
-    if relation == "contains":
-        return bool(geom.contains(spatial.geometry))
-    if relation == "crosses":
-        return bool(geom.crosses(spatial.geometry))
-    raise ProcessInputError(f"不支持的空间关系: {relation}", "invalid_input")
-
-
-def _to_local_meters(geom: BaseGeometry, origin_lon: float, origin_lat: float) -> BaseGeometry:
-    meters_per_deg_lon = _METERS_PER_DEG_LAT * max(abs(math.cos(math.radians(origin_lat))), 1e-6)
-
-    def _project(x: Any, y: Any, z: Any = None) -> tuple[Any, ...]:
-        mx = (x - origin_lon) * meters_per_deg_lon
-        my = (y - origin_lat) * _METERS_PER_DEG_LAT
-        if z is None:
-            return (mx, my)
-        return (mx, my, z)
-
-    return shapely_transform(_project, geom)
+    if spatial.longitude_center is not None:
+        geom = unwrap_longitudes(geom, spatial.longitude_center)
+    matched, _ = _spatial_predicate(geom, spatial.geometry, spatial.relation, spatial.distance_m)
+    return matched
 
 
 def _dedupe_elements(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -791,22 +780,34 @@ def _append_kml_geometry(parent: ET.Element, geometry: Any) -> None:
         point = ET.SubElement(parent, "Point")
         ET.SubElement(point, "coordinates").text = _kml_coord_pair(coords)
         return
-    if kind == "LineString" and isinstance(coords, list):
+    if kind == "LineString" and isinstance(coords, (list, tuple)):
         line = ET.SubElement(parent, "LineString")
         ET.SubElement(line, "coordinates").text = " ".join(
             _kml_coord_pair(item) for item in coords if isinstance(item, (list, tuple)) and len(item) >= 2
         )
         return
-    if kind == "Polygon" and isinstance(coords, list) and coords:
+    if kind == "GeometryCollection" and isinstance(geometry.get("geometries"), (list, tuple)):
+        multi = ET.SubElement(parent, "MultiGeometry")
+        for member in geometry["geometries"]:
+            _append_kml_geometry(multi, member)
+        return
+    if kind in {"MultiPoint", "MultiLineString", "MultiPolygon"} and isinstance(coords, (list, tuple)) and coords:
+        multi = ET.SubElement(parent, "MultiGeometry")
+        for part in coords:
+            _append_kml_geometry(multi, {"type": kind.removeprefix("Multi"), "coordinates": part})
+        return
+    if kind == "Polygon" and isinstance(coords, (list, tuple)) and coords:
         polygon = ET.SubElement(parent, "Polygon")
-        outer = ET.SubElement(polygon, "outerBoundaryIs")
-        ring = ET.SubElement(outer, "LinearRing")
-        ring_coords = coords[0] if isinstance(coords[0], list) else coords
-        ET.SubElement(ring, "coordinates").text = " ".join(
-            _kml_coord_pair(item)
-            for item in ring_coords
-            if isinstance(item, (list, tuple)) and len(item) >= 2
-        )
+        for index, ring_coords in enumerate(coords):
+            if not isinstance(ring_coords, (list, tuple)):
+                continue
+            boundary = ET.SubElement(polygon, "outerBoundaryIs" if index == 0 else "innerBoundaryIs")
+            ring = ET.SubElement(boundary, "LinearRing")
+            ET.SubElement(ring, "coordinates").text = " ".join(
+                _kml_coord_pair(item)
+                for item in ring_coords
+                if isinstance(item, (list, tuple)) and len(item) >= 2
+            )
 
 
 def _kml_coord_pair(raw: Any) -> str:
@@ -828,7 +829,7 @@ def _to_osm_xml(elements: list[dict[str, Any]], *, include_geometry: bool) -> st
         tags = item.get("tags") if isinstance(item.get("tags"), dict) else {}
         geom = item.get("geometry") if include_geometry else None
         if osm_type == "way":
-            way_entries.append((osm_id, tags, _linestring_coords(geom)))
+            way_entries.append((osm_id, tags, _way_coords(geom)))
             continue
         if osm_type == "relation":
             relation_entries.append((osm_id, tags))
@@ -842,7 +843,10 @@ def _to_osm_xml(elements: list[dict[str, Any]], *, include_geometry: bool) -> st
         _append_osm_tags(node, tags)
     for osm_id, tags, coords in way_entries:
         nd_refs: list[str] = []
-        for lon, lat in coords:
+        for index, (lon, lat) in enumerate(coords):
+            if index and index == len(coords) - 1 and coords[index] == coords[0]:
+                nd_refs.append(nd_refs[0])
+                continue
             node_id = str(next_node_id)
             next_node_id -= 1
             ET.SubElement(root, "node", {"id": node_id, "lon": str(lon), "lat": str(lat)})
@@ -865,10 +869,14 @@ def _append_osm_tags(parent: ET.Element, tags: dict[str, Any]) -> None:
         ET.SubElement(parent, "tag", {"k": str(key), "v": text})
 
 
-def _linestring_coords(geometry: Any) -> list[list[float]]:
-    if not isinstance(geometry, dict) or str(geometry.get("type") or "") != "LineString":
+def _way_coords(geometry: Any) -> list[list[float]]:
+    if not isinstance(geometry, dict):
         return []
     raw = geometry.get("coordinates")
+    if geometry.get("type") == "Polygon" and isinstance(raw, list) and len(raw) == 1:
+        raw = raw[0]
+    elif geometry.get("type") != "LineString":
+        return []
     if not isinstance(raw, list):
         return []
     points: list[list[float]] = []

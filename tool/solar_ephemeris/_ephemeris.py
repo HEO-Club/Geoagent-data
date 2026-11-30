@@ -10,6 +10,9 @@ from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from shapely.geometry import MultiPolygon, Polygon
+
+from tool._local_geometry import longitude_arc_center
 from tool.contract import Observation, RuntimeContext, declared_inputs
 
 _OP_POSITION = "sun_position"
@@ -197,30 +200,35 @@ class PvlibEngine:
         altitude_m: float,
     ) -> SunTimes:
         pd, get_solarposition, sun_rise_set_transit_spa = _require_pvlib()
-        noon = pd.Timestamp(
-            year=day.year,
-            month=day.month,
-            day=day.day,
-            hour=12,
-            tz=tz,
-        )
+        # SPA anchors each row to a UTC transit day. Its rise and set can lie
+        # on either side of that date, including in a caller-selected timezone.
+        midnights = pd.DatetimeIndex([day, day + timedelta(days=1)])
+        start, end = midnights.tz_localize(tz, ambiguous=True, nonexistent="shift_forward").tz_convert("UTC")
         spa = sun_rise_set_transit_spa(
-            pd.DatetimeIndex([noon]),
+            pd.date_range(start.normalize() - pd.Timedelta(days=1), end.ceil("D"), freq="D"),
             latitude=lat,
             longitude=lon,
         )
-        row = spa.iloc[0]
-        sunrise = _timestamp_to_datetime(row["sunrise"], tz)
-        sunset = _timestamp_to_datetime(row["sunset"], tz)
-        transit = _timestamp_to_datetime(row["transit"], tz)
+
+        def local_event(column: str) -> datetime | None:
+            for stamp in spa[column]:
+                event = _timestamp_to_datetime(stamp, tz)
+                if event is not None and event.date() == day:
+                    return event
+            return None
+
+        sunrise = local_event("sunrise")
+        sunset = local_event("sunset")
+        transit = local_event("transit")
         polar = _polar_flag(sunrise, sunset)
         twilight = _twilight_times(
             get_solarposition,
             pd,
             lat=lat,
             lon=lon,
-            day=day,
             tz=tz,
+            start=start,
+            end=end,
             altitude_m=altitude_m,
         )
         return SunTimes(
@@ -412,13 +420,14 @@ def _twilight_times(
     *,
     lat: float,
     lon: float,
-    day: date,
     tz: tzinfo,
+    start: Any,
+    end: Any,
     altitude_m: float,
 ) -> dict[str, datetime | None]:
-    start = pd.Timestamp(year=day.year, month=day.month, day=day.day, tz=tz)
-    end = start + pd.Timedelta(days=1)
-    index = pd.date_range(start, end, freq=_TWILIGHT_FREQ, inclusive="left")
+    if start >= end:
+        return _empty_twilight()
+    index = pd.date_range(start, end, freq=_TWILIGHT_FREQ)
     frame = get_solarposition(
         index,
         latitude=lat,
@@ -427,11 +436,11 @@ def _twilight_times(
         method="nrel_numpy",
     )
     elev = [float(value) for value in frame["apparent_elevation"].to_numpy()]
-    stamps = [_timestamp_to_datetime(item, tz) for item in index]
+    stamps = [_timestamp_to_datetime(item, timezone.utc) for item in index]
     times = [item for item in stamps if item is not None]
     if len(times) != len(elev):
         return _empty_twilight()
-    return {
+    crossings = {
         "civil_dawn": _crossing(times, elev, _CIVIL_DEG, rising=True),
         "civil_dusk": _crossing(times, elev, _CIVIL_DEG, rising=False),
         "nautical_dawn": _crossing(times, elev, _NAUTICAL_DEG, rising=True),
@@ -439,6 +448,8 @@ def _twilight_times(
         "astronomical_dawn": _crossing(times, elev, _ASTRONOMICAL_DEG, rising=True),
         "astronomical_dusk": _crossing(times, elev, _ASTRONOMICAL_DEG, rising=False),
     }
+    return {key: instant.astimezone(tz) if instant and start <= instant < end else None
+            for key, instant in crossings.items()}
 
 
 def _empty_twilight() -> dict[str, datetime | None]:
@@ -516,6 +527,16 @@ def _parse_locations(raw: Any, ctx: RuntimeContext | None) -> list[GeoPoint]:
     resolved = _resolve_ref(raw, ctx, field="locations")
     if isinstance(resolved, str):
         resolved = _maybe_json(resolved)
+    # A bare list in the plural locations field enumerates observing sites.
+    # The single area field and explicit GeoJSON polygons keep their centroid semantics.
+    if isinstance(resolved, (list, tuple)) and resolved and all(_is_coord_pair(item) for item in resolved):
+        points = []
+        for pair in resolved:
+            point = _point_from_pair(pair[0], pair[1])
+            if point is None:
+                raise EphemerisInputError("locations 包含无效坐标", "invalid_input")
+            points.append(point)
+        return points
     sites = _collect_sites(resolved)
     if sites:
         return sites
@@ -562,13 +583,9 @@ def _walk_sites(raw: Any, found: list[GeoPoint], *, depth: int) -> None:
             if point is not None:
                 found.append(point)
             return
-        if raw and all(isinstance(item, (list, tuple)) and _is_coord_pair(item) for item in raw):
-            if len(raw) >= 3:
-                polygon = [_point_from_pair(item[0], item[1]) for item in raw]
-                points = [item for item in polygon if item is not None]
-                if len(points) >= 3:
-                    found.append(_centroid(points))
-                    return
+        if len(raw) >= 3 and all(_is_coord_pair(item) for item in raw):
+            found.append(_polygon_centroid([[raw]]))
+            return
         for item in raw:
             _walk_sites(item, found, depth=depth + 1)
         return
@@ -593,10 +610,9 @@ def _walk_sites(raw: Any, found: list[GeoPoint], *, depth: int) -> None:
             return
     if isinstance(geom, dict) and geom.get("type") in {"Polygon", "MultiPolygon"}:
         coords = geom.get("coordinates")
-        ring = _first_ring(coords)
-        if ring is not None:
-            found.append(_centroid(ring, label=_label_of(raw)))
-            return
+        polygons = [coords] if geom["type"] == "Polygon" else coords
+        found.append(_polygon_centroid(polygons, label=_label_of(raw)))
+        return
     bbox = _bbox_from_mapping(raw)
     if bbox is not None:
         found.append(_bbox_centroid(bbox, label=_label_of(raw)))
@@ -733,10 +749,14 @@ def _parse_datetime(raw: Any, zone: ResolvedZone) -> datetime:
                 "missing_input",
             )
     if parsed.tzinfo is None:
-        try:
-            return parsed.replace(tzinfo=zone.tz)
-        except Exception as exc:
-            raise EphemerisInputError("datetime 无法按给定时区本地化", "invalid_timezone") from exc
+        local = parsed.replace(tzinfo=zone.tz)
+        # Attaching ZoneInfo alone also accepts wall times skipped by a clock change.
+        round_trip = local.astimezone(timezone.utc).astimezone(zone.tz)
+        if round_trip.replace(tzinfo=None) != parsed:
+            raise EphemerisInputError("该本地时刻在指定时区不存在，请核对时刻或传入 UTC 时间", "invalid_input")
+        if local.utcoffset() != local.replace(fold=1 - local.fold).utcoffset():
+            raise EphemerisInputError("该本地时刻在时区切换时出现两次，请提供带 UTC 偏移的时刻", "invalid_input")
+        return local
     return parsed
 
 
@@ -970,8 +990,6 @@ def _validated_bbox(
         return None
     if east == west or north == south:
         return None
-    if west > east:
-        west, east = east, west
     if south > north:
         south, north = north, south
     return west, south, east, north
@@ -983,8 +1001,10 @@ def _bbox_centroid(
     label: str | None = None,
 ) -> GeoPoint:
     west, south, east, north = bbox
+    if west > east:
+        east += 360.0
     return GeoPoint(
-        lon=(west + east) / 2.0,
+        lon=_wrapped_lon((west + east) / 2.0),
         lat=(south + north) / 2.0,
         label=label,
         from_centroid=True,
@@ -992,24 +1012,53 @@ def _bbox_centroid(
 
 
 def _centroid(points: list[GeoPoint], label: str | None = None) -> GeoPoint:
-    lon = sum(item.lon for item in points) / len(points)
+    longitudes = [item.lon for item in points]
+    if max(longitudes) - min(longitudes) > 180:
+        center = longitude_arc_center(longitudes)
+        longitudes = [center + _wrapped_lon(value - center) for value in longitudes]
+    lon = _wrapped_lon(math.fsum(longitudes) / len(points))
     lat = sum(item.lat for item in points) / len(points)
-    return GeoPoint(lon=lon, lat=lat, label=label, from_centroid=True)
+    return GeoPoint(lon=180.0 if lon == -180.0 else lon, lat=lat, label=label, from_centroid=True)
 
 
-def _first_ring(raw: Any) -> list[GeoPoint] | None:
-    if not isinstance(raw, list) or not raw:
-        return None
-    ring = raw[0] if raw and isinstance(raw[0], list) and raw[0] and isinstance(raw[0][0], (list, tuple)) else raw
-    if not isinstance(ring, list):
-        return None
-    points: list[GeoPoint] = []
-    for item in ring:
-        point = _parse_point(item)
-        if point is None:
-            return None
-        points.append(point)
-    return points if len(points) >= 3 else None
+def _wrapped_lon(lon: float) -> float:
+    return lon if -180.0 <= lon <= 180.0 else (lon + 180.0) % 360.0 - 180.0
+
+
+def _polygon_centroid(parts: Any, label: str | None = None) -> GeoPoint:
+    """Area-weighted centroid in continuous longitude/latitude, including holes."""
+    error = EphemerisInputError("区域必须有有效的多边形边界", "invalid_input")
+    if not isinstance(parts, (list, tuple)) or not parts:
+        raise error
+    polygons = []
+    origin = None
+    for part in parts:
+        if not isinstance(part, (list, tuple)) or not part:
+            raise error
+        rings = []
+        for ring in part:
+            if not isinstance(ring, (list, tuple)) or len(ring) < 3:
+                raise error
+            coords = []
+            previous = origin
+            for item in ring:
+                point = _parse_point(item)
+                if point is None:
+                    raise error
+                if origin is None:
+                    origin = point.lon
+                lon = point.lon if previous is None else previous + _wrapped_lon(point.lon - previous)
+                coords.append((lon, point.lat))
+                previous = lon
+            rings.append(coords)
+        polygon = Polygon(rings[0], rings[1:])
+        if not polygon.is_valid or polygon.area == 0:
+            raise error
+        polygons.append(polygon)
+    center = MultiPolygon(polygons).centroid
+    lon = _wrapped_lon(center.x)
+    # A different first vertex can put the identical dateline centroid on -180.
+    return GeoPoint(lon=180.0 if lon == -180.0 else lon, lat=center.y, label=label, from_centroid=True)
 
 
 def _label_of(raw: Any) -> str | None:

@@ -94,7 +94,7 @@ def test_edit_publication_requires_a_decodable_image(tmp_path, operation, failur
 @pytest.fixture
 def map_session(tmp_path):
     session = McpSession(workspace_dir=tmp_path, dispatcher=lambda *a, **kw: Observation(
-        ok=True, result={'layers': [{'representation': 'vector'}]},
+        ok=True, result={'layers': [{'representation': 'vector'}], 'applied': {'area': kw['inputs']['area']}},
     ))
     first, images = call_with_images(session, 'map_layer_query__load_layer', {'purpose': 'offline', 'area': 'Berlin'})
     assert first['ok'] and not images
@@ -106,7 +106,7 @@ def assert_previous_map_preserved(session):
     assert session.ctx.active_area == 'Berlin'
     assert session.ctx.extras['_previous_tool_step'] == 1
     assert session.step_results == {1: session.ctx.previous_tool_result}
-    assert session.ctx.previous_tool_result == {'layers': [{'representation': 'vector'}]}
+    assert session.ctx.previous_tool_result == {'layers': [{'representation': 'vector'}], 'applied': {'area': 'Berlin'}}
 
 
 @pytest.mark.parametrize('layers', [
@@ -232,6 +232,40 @@ def test_streetview_auth_error_is_not_retried(monkeypatch):
     assert len(attempts) == 1
 
 
+def test_crop_preview_composites_transparent_and_semitransparent_pixels(tmp_path):
+    original = tmp_path / 'overlay.png'
+    picture = Image.new('RGBA', (64, 32), (255, 0, 0, 0))
+    picture.paste((0, 0, 255, 128), (32, 0, 64, 32))
+    picture.save(original)
+    session = McpSession(workspace_dir=tmp_path / 'runtime', initial_images=[original],
+                         allowed_file_roots=[tmp_path])
+    payload, images = call_with_images(session, 'image_edit__crop', {
+        'purpose': 'check alpha delivery', 'image': 'input_0001', 'region': [0, 0, 64, 32], 'output_format': 'png',
+    })
+    assert payload['ok'] and len(images) == 1
+    with Image.open(io.BytesIO(base64.b64decode(images[0].data))) as preview:
+        assert preview.getpixel((12, 16)) == (128, 128, 128)
+        assert preview.getpixel((52, 16)) == pytest.approx((64, 64, 192), abs=2)
+
+
+def test_preview_resizes_color_keyed_png_without_exposing_key_color(tmp_path):
+    from tool.mcp.media import local_image_content
+    session = McpSession(workspace_dir=tmp_path / 'runtime')
+    previews = []
+    for i, key in enumerate([(255, 0, 0), (0, 0, 255)], start=1):
+        image = Image.new('RGB', (3200, 16), 'white')
+        for x in range(0, image.width, 2):
+            image.paste(key, (x, 0, x + 1, image.height))
+        path = session.workspace_dir / f'color-key-{i}.png'
+        image.save(path, transparency=key)
+        image_id = f'img_{i}'
+        session.ctx.image_store.register(path, image_id=image_id)
+        payload = {'ok': True, 'result': {'image_id': image_id}}
+        [preview] = local_image_content(session, 'image_edit__crop', payload)
+        previews.append(preview.data)
+    assert previews[0] == previews[1]
+
+
 @pytest.mark.parametrize('kind', ['page', 'video'])
 def test_page_screenshots_and_video_frames_deliver_only_owned_registered_pixels(tmp_path, kind):
     from tool.mcp.media import local_image_content
@@ -286,6 +320,20 @@ def test_satellite_query_delivers_pixels_without_revealing_alpha_mask(satellite_
     with Image.open(io.BytesIO(base64.b64decode(images[0].data))) as image:
         assert image.getpixel((4, 8))[1] > 240
         assert image.getpixel((28, 8)) == (128, 128, 128)
+
+
+def test_satellite_zero_valid_pixels_preserves_scene_but_delivers_no_image(satellite_session):
+    preview = Image.new('RGBA', (12, 12), (20, 80, 30, 0))
+    data = io.BytesIO()
+    preview.save(data, format='PNG')
+    satellite_session.ctx.extras['satellite_imagery_query_provider'].png = data.getvalue()
+    payload, images = call_with_images(satellite_session, 'satellite_imagery_query__retrieve', {
+        'purpose': 'check visible satellite evidence', 'area': SATELLITE_AREA, 'time_range': '2024',
+    })
+    result = payload['result']
+    assert payload['ok'] and result['coverage'] and result['scene_id']
+    assert result['preview_usable'] is False and result['preview_status'] == 'no_valid_pixels'
+    assert images == [] and 'image_id' not in result
 
 
 def test_satellite_compare_time_delivers_diff_then_matching_overlay(satellite_session):

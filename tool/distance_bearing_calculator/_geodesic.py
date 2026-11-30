@@ -8,14 +8,14 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from pyproj import CRS, Geod, Transformer
+from pyproj import Geod
 from shapely.geometry import mapping, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import transform as shapely_transform
-from shapely.ops import unary_union
 
-from tool._crs import gcj02_to_wgs84, is_gcj02
+from tool._crs import is_gcj02, is_wgs84
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool._local_geometry import CoordinateTransformError, geometry_distance_m, local_projector, projection_center, wgs84_xy
 
 _OP_DISTANCE = "distance"
 _OP_BEARING = "bearing"
@@ -59,7 +59,7 @@ _NO_DATUM_ASSUMPTION = "测地计算在 WGS84 椭球上进行；GCJ-02 输入会
 _COORD_ORDER_ASSUMPTION = "无法唯一判定时，坐标串按 lon,lat 解析"
 _NO_SESSION_ASSUMPTION = "本步只返回测地计算结果，未打开街景或地图会话"
 _PATH_ASSUMPTION = "多于两个点时 value 是相邻测地段之和，不是首尾直线距离"
-_GEOMETRY_ASSUMPTION = "沿几何长度按顶点测地段累加，未加密插值"
+_GEOMETRY_ASSUMPTION = "沿每条线分别累加相邻顶点的 WGS84 椭球距离；高程不参与计算"
 _WIDTH_POINTS_ASSUMPTION = "两点或两要素的宽度按最近测地距解释"
 _WIDTH_POLYGON_ASSUMPTION = "面要素宽度取局部 AEQD 投影下最小外接矩形短边"
 _NEAREST_PROJECTED_ASSUMPTION = "非点要素的最近距在局部 AEQD 投影面计算，未做椭球最近点迭代"
@@ -117,6 +117,8 @@ def execute_distance(
         if mode == _MODE_GEOMETRY:
             return _distance_geometry(points, features, unit=unit)
         return _distance_geodesic(points, features, unit=unit)
+    except CoordinateTransformError as exc:
+        return _fail(str(exc), "invalid_input")
     except GeodesicInputError as exc:
         return _fail(str(exc), exc.error_code)
 
@@ -145,7 +147,9 @@ def execute_bearing(
                 "reference=image_axis 属于图像量测，请改用 image_measure",
                 "unsupported_reference",
             )
-        fwd, back, _distance_m = _geod_inv(origin, target)
+        fwd, back, distance_m = _geod_inv(origin, target)
+        if distance_m == 0:
+            raise GeodesicInputError("起点与终点重合，方位角无定义", "invalid_input")
         crs = _result_crs([origin.crs, target.crs])
         azimuth = _norm_azimuth(fwd)
         back_azimuth = _norm_azimuth(back)
@@ -170,6 +174,8 @@ def execute_bearing(
                 "assumptions": _assumptions(crs=crs),
             }
         )
+    except CoordinateTransformError as exc:
+        return _fail(str(exc), "invalid_input")
     except GeodesicInputError as exc:
         return _fail(str(exc), exc.error_code)
 
@@ -194,7 +200,7 @@ def _distance_geodesic(
             )
         raise GeodesicInputError("geodesic 需要至少两个可解析坐标点", "invalid_input")
     return _path_observation(
-        path,
+        [path],
         unit=unit,
         mode=_MODE_GEODESIC,
         method="geodesic" if len(path) == 2 else "geodesic_path",
@@ -210,21 +216,17 @@ def _distance_geometry(
 ) -> Observation:
     line_features = [item for item in features if item.geometry.geom_type in _LINE_GEOM_TYPES]
     if line_features:
-        vertices: list[GeoPoint] = []
-        crs_tags: list[str] = []
+        paths: list[list[GeoPoint]] = []
         for item in line_features:
-            crs_tags.append(item.crs)
-            vertices.extend(_points_along_geom(item.geometry, crs=item.crs))
-        if len(vertices) < 2:
-            raise GeodesicInputError("geometry 需要至少两个顶点的线要素", "invalid_input")
-        extra = [_GEOMETRY_ASSUMPTION]
+            lines = item.geometry.geoms if item.geometry.geom_type == "MultiLineString" else [item.geometry]
+            for line in lines:
+                paths.append([GeoPoint(lon=coord[0], lat=coord[1], crs=item.crs) for coord in line.coords])
         return _path_observation(
-            vertices,
+            paths,
             unit=unit,
             mode=_MODE_GEOMETRY,
             method="geometry_length",
-            extra_assumptions=extra,
-            crs=_result_crs(crs_tags),
+            extra_assumptions=[_GEOMETRY_ASSUMPTION],
         )
     if any(item.geometry.geom_type in _POLY_GEOM_TYPES for item in features):
         raise GeodesicInputError(
@@ -235,7 +237,7 @@ def _distance_geometry(
     if len(path) < 2:
         raise GeodesicInputError("geometry 需要 LineString 或至少两个坐标点", "invalid_input")
     return _path_observation(
-        path,
+        [path],
         unit=unit,
         mode=_MODE_GEOMETRY,
         method="geometry_length",
@@ -261,7 +263,7 @@ def _distance_width(
         return _polygon_width_observation(polygons[0], unit=unit)
     if len(points) >= 2:
         return _path_observation(
-            points[:2],
+            [points[:2]],
             unit=unit,
             mode=_MODE_WIDTH,
             method="nearest_geodesic",
@@ -270,7 +272,7 @@ def _distance_width(
     feature_points = _points_from_features(features)
     if len(feature_points) >= 2:
         return _path_observation(
-            feature_points[:2],
+            [feature_points[:2]],
             unit=unit,
             mode=_MODE_WIDTH,
             method="nearest_geodesic",
@@ -283,32 +285,33 @@ def _distance_width(
 
 
 def _path_observation(
-    path: list[GeoPoint],
+    paths: list[list[GeoPoint]],
     *,
     unit: str,
     mode: str,
     method: str,
     extra_assumptions: list[str] | None = None,
-    crs: str | None = None,
 ) -> Observation:
     segments: list[dict[str, Any]] = []
     total_m = 0.0
-    for start, end in zip(path, path[1:], strict=False):
-        _fwd, _back, dist_m = _geod_inv(start, end)
-        total_m += dist_m
-        segments.append(
-            {
-                "from": _point_applied(start),
-                "to": _point_applied(end),
-                "distance_m": dist_m,
-            }
-        )
-    resolved_crs = crs or _result_crs([item.crs for item in path])
+    for path in paths:
+        for start, end in zip(path, path[1:], strict=False):
+            _fwd, _back, dist_m = _geod_inv(start, end)
+            total_m += dist_m
+            segments.append(
+                {
+                    "from": _point_applied(start),
+                    "to": _point_applied(end),
+                    "distance_m": dist_m,
+                }
+            )
+    vertices = [point for path in paths for point in path]
+    resolved_crs = _result_crs([item.crs for item in vertices])
     applied: dict[str, Any] = {
         "mode": mode,
         "unit": unit,
-        "point_count": len(path),
-        "points": [_point_applied(item) for item in path],
+        "point_count": len(vertices),
+        "points": [_point_applied(item) for item in vertices],
     }
     assumptions = _assumptions(crs=resolved_crs, extra=extra_assumptions)
     payload: dict[str, Any] = {
@@ -332,7 +335,7 @@ def _nearest_observation(left: ParsedFeature, right: ParsedFeature, *, unit: str
         start = GeoPoint(lat=float(left.geometry.y), lon=float(left.geometry.x), crs=left.crs)
         end = GeoPoint(lat=float(right.geometry.y), lon=float(right.geometry.x), crs=right.crs)
         return _path_observation(
-            [start, end],
+            [[start, end]],
             unit=unit,
             mode=_MODE_WIDTH,
             method="nearest_geodesic",
@@ -340,10 +343,7 @@ def _nearest_observation(left: ParsedFeature, right: ParsedFeature, *, unit: str
         )
     if left.geometry.is_empty or right.geometry.is_empty:
         raise GeodesicInputError("width 要素几何为空", "invalid_input")
-    lon_0, lat_0 = _mid_centroid(left.geometry, right.geometry)
-    projected_left = _project_aeqd(left.geometry, lon_0=lon_0, lat_0=lat_0)
-    projected_right = _project_aeqd(right.geometry, lon_0=lon_0, lat_0=lat_0)
-    dist_m = float(projected_left.distance(projected_right))
+    dist_m = geometry_distance_m(left.geometry, right.geometry)
     crs = _result_crs([left.crs, right.crs])
     applied = {
         "mode": _MODE_WIDTH,
@@ -371,12 +371,10 @@ def _nearest_observation(left: ParsedFeature, right: ParsedFeature, *, unit: str
 
 def _polygon_width_observation(feature: ParsedFeature, *, unit: str) -> Observation:
     geom = feature.geometry
-    if geom.geom_type == "MultiPolygon":
-        geom = unary_union(geom)
     if geom.is_empty or geom.geom_type not in _POLY_GEOM_TYPES:
         raise GeodesicInputError("width 需要有效 Polygon", "invalid_input")
-    centroid = geom.centroid
-    projected = _project_aeqd(geom, lon_0=float(centroid.x), lat_0=float(centroid.y))
+    project = local_projector(*projection_center(geom, geom)).transform
+    projected = shapely_transform(project, geom)
     mrr = projected.minimum_rotated_rectangle
     width_m = _mrr_short_side_m(mrr)
     if width_m <= 0:
@@ -563,10 +561,12 @@ def _collect_points(raw: Any) -> list[GeoPoint]:
     return found
 
 
-def _walk_points(raw: Any, found: list[GeoPoint], *, depth: int) -> None:
+def _walk_points(raw: Any, found: list[GeoPoint], *, depth: int, crs: str = _CRS_WGS84) -> None:
     if depth > 6 or raw is None:
         return
-    point = _parse_point(raw)
+    if isinstance(raw, dict):
+        crs = _crs_of(raw) or crs
+    point = _parse_point(raw, crs)
     if point is not None and not _is_bbox(raw):
         found.append(point)
         return
@@ -574,26 +574,20 @@ def _walk_points(raw: Any, found: list[GeoPoint], *, depth: int) -> None:
         if raw and all(isinstance(item, (int, float, str)) for item in raw):
             return
         for item in raw:
-            _walk_points(item, found, depth=depth + 1)
+            _walk_points(item, found, depth=depth + 1, crs=crs)
         return
     if not isinstance(raw, dict):
         return
     for key in ("location", "origin", "destination", "center", "point"):
         if key in raw:
-            nested = _parse_point(raw[key])
+            nested = _parse_point(raw[key], crs)
             if nested is not None:
                 found.append(_as_wgs84_point(nested))
-    geom = raw.get("geometry")
-    if isinstance(geom, dict) and geom.get("type") == "Point":
-        parsed = _parse_point(geom.get("coordinates"))
-        if parsed is not None:
-            crs = _crs_of(raw) or _crs_of(geom) or parsed.crs
-            found.append(_as_wgs84_point(GeoPoint(lat=parsed.lat, lon=parsed.lon, crs=crs)))
     for key in ("results", "elements", "features", "points", "hits"):
         nested_list = raw.get(key)
         if isinstance(nested_list, list):
             for item in nested_list:
-                _walk_points(item, found, depth=depth + 1)
+                _walk_points(item, found, depth=depth + 1, crs=crs)
 
 
 def _collect_features(raw: Any) -> list[ParsedFeature]:
@@ -602,26 +596,28 @@ def _collect_features(raw: Any) -> list[ParsedFeature]:
     return found
 
 
-def _walk_features(raw: Any, found: list[ParsedFeature], *, depth: int) -> None:
+def _walk_features(raw: Any, found: list[ParsedFeature], *, depth: int, crs: str = _CRS_WGS84) -> None:
     if depth > 6 or raw is None:
         return
-    feature = _parse_feature(raw)
+    if isinstance(raw, dict):
+        crs = _crs_of(raw) or crs
+    feature = _parse_feature(raw, crs)
     if feature is not None:
         found.append(feature)
         return
     if isinstance(raw, list):
         if _is_coord_pair(raw):
-            point = _parse_point(raw)
+            point = _parse_point(raw, crs)
             if point is not None:
                 found.append(_feature_from_point(point))
             return
         if raw and all(isinstance(item, (list, tuple)) and _is_coord_pair(item) for item in raw):
             geom = _shape_from_mapping({"type": "LineString", "coordinates": raw})
             if geom is not None:
-                found.append(_as_wgs84_feature(ParsedFeature(geometry=geom)))
+                found.append(_as_wgs84_feature(ParsedFeature(geometry=geom, crs=crs)))
             return
         for item in raw:
-            _walk_features(item, found, depth=depth + 1)
+            _walk_features(item, found, depth=depth + 1, crs=crs)
         return
     if not isinstance(raw, dict):
         return
@@ -629,17 +625,11 @@ def _walk_features(raw: Any, found: list[ParsedFeature], *, depth: int) -> None:
         nested = raw.get(key)
         if isinstance(nested, list):
             for item in nested:
-                _walk_features(item, found, depth=depth + 1)
+                _walk_features(item, found, depth=depth + 1, crs=crs)
 
 
-def _parse_feature(raw: Any) -> ParsedFeature | None:
+def _parse_feature(raw: Any, crs: str) -> ParsedFeature | None:
     if isinstance(raw, dict):
-        crs = _crs_of(raw)
-        if raw.get("type") == "Feature":
-            geom = _shape_from_mapping(raw.get("geometry"))
-            if geom is not None:
-                return _as_wgs84_feature(ParsedFeature(geometry=geom, crs=crs or _CRS_WGS84))
-            return None
         if raw.get("type") in {
             "Point",
             "MultiPoint",
@@ -658,13 +648,13 @@ def _parse_feature(raw: Any) -> ParsedFeature | None:
             geom = _shape_from_mapping(nested)
             if geom is not None:
                 return _as_wgs84_feature(
-                    ParsedFeature(geometry=geom, crs=crs or _crs_of(nested) or _CRS_WGS84)
+                    ParsedFeature(geometry=geom, crs=_crs_of(nested) or crs)
                 )
-        point = _parse_point(raw)
+        point = _parse_point(raw, crs)
         if point is not None:
             return _feature_from_point(point)
         return None
-    point = _parse_point(raw)
+    point = _parse_point(raw, crs)
     if point is not None:
         return _feature_from_point(point)
     return None
@@ -689,18 +679,19 @@ def _feature_from_point(point: GeoPoint) -> ParsedFeature:
 
 
 def _as_wgs84_point(point: GeoPoint) -> GeoPoint:
-    if not is_gcj02(point.crs):
-        return point
-    lon, lat = gcj02_to_wgs84(point.lon, point.lat)
-    return GeoPoint(lat=lat, lon=lon, crs=_CRS_WGS84)
+    lon, lat = wgs84_xy(point.lon, point.lat, point.crs)
+    return GeoPoint(lat=lat, lon=lon)
 
 
 def _as_wgs84_feature(feature: ParsedFeature) -> ParsedFeature:
-    if not is_gcj02(feature.crs):
-        return feature
+    if is_wgs84(feature.crs):
+        west, south, east, north = feature.geometry.bounds
+        if not (-180 <= west <= east <= 180 and -90 <= south <= north <= 90):
+            raise CoordinateTransformError("几何超出 WGS84 经纬度范围")
+        return ParsedFeature(geometry=feature.geometry)
 
     def _project(x: float, y: float, z: float | None = None) -> tuple[float, ...]:
-        lon, lat = gcj02_to_wgs84(x, y)
+        lon, lat = wgs84_xy(x, y, feature.crs)
         if z is None:
             return lon, lat
         return lon, lat, z
@@ -708,11 +699,11 @@ def _as_wgs84_feature(feature: ParsedFeature) -> ParsedFeature:
     return ParsedFeature(geometry=shapely_transform(_project, feature.geometry), crs=_CRS_WGS84)
 
 
-def _parse_point(raw: Any) -> GeoPoint | None:
+def _parse_point(raw: Any, crs: str = _CRS_WGS84) -> GeoPoint | None:
     if isinstance(raw, GeoPoint):
         return _as_wgs84_point(raw)
     if isinstance(raw, str):
-        return _parse_coordinate_query(raw)
+        return _parse_coordinate_query(raw, crs)
     if isinstance(raw, (list, tuple)):
         if len(raw) < 2:
             return None
@@ -722,40 +713,27 @@ def _parse_point(raw: Any) -> GeoPoint | None:
         second = _as_float(raw[1])
         if first is None or second is None:
             return None
-        return _point_from_pair(first, second)
+        return _point_from_pair(first, second, crs=crs)
     if isinstance(raw, dict):
-        crs = _crs_of(raw) or _CRS_WGS84
+        crs = _crs_of(raw) or crs
         lat = _as_float(raw.get("lat", raw.get("latitude")))
         lon = _as_float(raw.get("lon", raw.get("lng", raw.get("longitude"))))
         nested = raw.get("location")
-        if isinstance(nested, dict) and (lat is None or lon is None):
-            lat = _as_float(nested.get("lat", nested.get("latitude")))
-            lon = _as_float(nested.get("lon", nested.get("lng", nested.get("longitude"))))
-            crs = _crs_of(nested) or crs
-        elif isinstance(nested, str) and (lat is None or lon is None):
-            parsed = _parse_coordinate_query(nested)
-            return None if parsed is None else _as_wgs84_point(
-                GeoPoint(lat=parsed.lat, lon=parsed.lon, crs=crs)
-            )
-        elif isinstance(nested, (list, tuple)) and (lat is None or lon is None):
-            parsed = _parse_point(nested)
-            return None if parsed is None else _as_wgs84_point(
-                GeoPoint(lat=parsed.lat, lon=parsed.lon, crs=crs)
-            )
         if lat is None or lon is None:
+            if nested is not None:
+                return _parse_point(nested, crs)
+            geometry = raw.get("geometry")
+            if isinstance(geometry, dict) and geometry.get("type") == "Point":
+                return _parse_point(geometry, crs)
             coords = raw.get("coordinates")
-            if isinstance(coords, (list, tuple)):
-                parsed = _parse_point(coords)
-                if parsed is not None:
-                    return _as_wgs84_point(GeoPoint(lat=parsed.lat, lon=parsed.lon, crs=crs))
-            return None
-        if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
+            if _is_coord_pair(coords):
+                return _parse_point(coords, crs)
             return None
         return _as_wgs84_point(GeoPoint(lat=lat, lon=lon, crs=crs))
     return None
 
 
-def _parse_coordinate_query(raw: str) -> GeoPoint | None:
+def _parse_coordinate_query(raw: str, crs: str = _CRS_WGS84) -> GeoPoint | None:
     text = raw.strip()
     if not text or text == _PREVIOUS:
         return None
@@ -766,10 +744,12 @@ def _parse_coordinate_query(raw: str) -> GeoPoint | None:
     second = _as_float(parts[1])
     if first is None or second is None:
         return None
-    return _point_from_pair(first, second)
+    return _point_from_pair(first, second, crs=crs)
 
 
 def _point_from_pair(first: float, second: float, *, crs: str = _CRS_WGS84) -> GeoPoint | None:
+    if not is_wgs84(crs) and not is_gcj02(crs):
+        return _as_wgs84_point(GeoPoint(lon=first, lat=second, crs=crs))
     if abs(first) > 90.0 and abs(second) <= 90.0:
         lon, lat = first, second
     elif abs(second) > 90.0 and abs(first) <= 90.0:
@@ -792,41 +772,9 @@ def _points_from_features(features: list[ParsedFeature]) -> list[GeoPoint]:
     return points
 
 
-def _points_along_geom(geom: BaseGeometry, *, crs: str) -> list[GeoPoint]:
-    if geom.geom_type == "LineString":
-        return [GeoPoint(lat=float(y), lon=float(x), crs=crs) for x, y in geom.coords]
-    if geom.geom_type == "MultiLineString":
-        points: list[GeoPoint] = []
-        for part in geom.geoms:
-            points.extend(_points_along_geom(part, crs=crs))
-        return points
-    return []
-
-
 def _geod_inv(origin: GeoPoint, target: GeoPoint) -> tuple[float, float, float]:
     fwd, back, dist_m = _GEOD.inv(origin.lon, origin.lat, target.lon, target.lat)
     return float(fwd), float(back), float(dist_m)
-
-
-def _project_aeqd(geom: BaseGeometry, *, lon_0: float, lat_0: float) -> BaseGeometry:
-    crs = CRS.from_proj4(
-        f"+proj=aeqd +lat_0={lat_0} +lon_0={lon_0} +datum=WGS84 +units=m +no_defs"
-    )
-    transformer = Transformer.from_crs(CRS.from_epsg(4326), crs, always_xy=True)
-
-    def _project(x: float, y: float, z: float | None = None) -> tuple[float, ...]:
-        east, north = transformer.transform(x, y)
-        if z is None:
-            return east, north
-        return east, north, z
-
-    return shapely_transform(_project, geom)
-
-
-def _mid_centroid(left: BaseGeometry, right: BaseGeometry) -> tuple[float, float]:
-    lon = (float(left.centroid.x) + float(right.centroid.x)) / 2.0
-    lat = (float(left.centroid.y) + float(right.centroid.y)) / 2.0
-    return lon, lat
 
 
 def _mrr_short_side_m(mrr: BaseGeometry) -> float:
@@ -871,14 +819,11 @@ def _result_crs(tags: list[str]) -> str:
 
 def _crs_of(raw: dict[str, Any]) -> str | None:
     value = raw.get("crs", raw.get("datum"))
-    if isinstance(value, str) and value.strip():
-        return value.strip().lower()
     if isinstance(value, dict):
-        name = value.get("properties", value) if isinstance(value.get("properties"), dict) else value
-        if isinstance(name, dict):
-            text = name.get("name", name.get("code"))
-            if isinstance(text, str) and text.strip():
-                return text.strip().lower()
+        fields = value["properties"] if isinstance(value.get("properties"), dict) else value
+        value = fields.get("name", fields.get("code"))
+    if isinstance(value, (str, int)) and str(value).strip():
+        return str(value).strip()
     return None
 
 

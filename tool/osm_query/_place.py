@@ -6,8 +6,15 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any
 
+from pyproj.enums import TransformDirection
+from shapely.geometry import GeometryCollection, LineString, Point
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import nearest_points, transform
+
+from tool._local_geometry import local_projector, unwrap_longitudes
 from tool.contract import RuntimeContext
 from tool.osm_query._query import (
     BBox,
@@ -22,6 +29,7 @@ from tool.osm_query._query import (
     _check_call_control,
     _fmt_num,
     _map_feature_type,
+    _require_elements,
     _tag_filters,
 )
 
@@ -290,6 +298,7 @@ def search_places(
             else:
                 places, absent = _places_from(
                     elements,
+                    scope=scope,
                     subject_name=subject_name,
                     reference_name=reference_name,
                     also_name=also_name,
@@ -311,6 +320,7 @@ def search_places(
         for tile in tiles:
             got, absent = _scan(
                 tile,
+                scope=scope,
                 provider=provider,
                 timeout_sec=timeout_sec,
                 limit=limit,
@@ -383,8 +393,8 @@ def _direction_name(raw: Any) -> str:
 def _bounds(scope: QueryScope, provider: Any, timeout_sec: int) -> BBox | None:
     if scope.kind == _KIND_BBOX and scope.bbox is not None:
         return scope.bbox
-    if scope.kind == _KIND_AROUND_POINT and scope.center is not None and scope.radius_m:
-        return _box_around(scope.center.lat, scope.center.lon, scope.radius_m)
+    if scope.kind == _KIND_AROUND_POINT and scope.center is not None and scope.radius_m is not None:
+        return _box_around(scope.center.lat, scope.center.lon, max(scope.radius_m, 1))
     if scope.kind == _KIND_AREA_ID and scope.area_id is not None and scope.area_id >= _RELATION_AREA_OFFSET:
         relation_id = scope.area_id - _RELATION_AREA_OFFSET
         ql = f"[out:json][timeout:{timeout_sec}];\nrel({relation_id});\nout bb;"
@@ -493,6 +503,7 @@ def _split4(bounds: BBox, within_m: int) -> list[BBox] | None:
 def _scan(
     tile: BBox,
     *,
+    scope: QueryScope,
     provider: Any,
     timeout_sec: int,
     limit: int,
@@ -525,6 +536,7 @@ def _scan(
         spatial=spatial,
         timeout_sec=timeout_sec,
         limit=limit,
+        tile_bbox=tile,
     )
     budget.last_ql = ql
     if len(elements) >= limit:
@@ -538,6 +550,7 @@ def _scan(
         for child in children:
             got, absent = _scan(
                 child,
+                scope=scope,
                 provider=provider,
                 timeout_sec=timeout_sec,
                 limit=limit,
@@ -563,6 +576,7 @@ def _scan(
         dem.cover(tile)
     return _places_from(
         elements,
+        scope=scope,
         subject_name=subject_name,
         reference_name=reference_name,
         also_name=also_name,
@@ -580,6 +594,7 @@ def _scan(
 def _places_from(
     elements: list[dict[str, Any]],
     *,
+    scope: QueryScope,
     subject_name: str,
     reference_name: str,
     also_name: str,
@@ -594,6 +609,8 @@ def _places_from(
 ) -> tuple[list[dict[str, Any]], int]:
     subjects = [item for item in elements if _matches(item, subject_filter) and len(_points(item)) >= 2]
     references = [item for item in elements if _matches(item, reference_filter) and len(_points(item)) >= 2]
+    if not subjects or not references:
+        return [], 0
     others = [item for item in elements if _matches(item, also_filter) and len(_points(item)) >= 2] if also_filter else []
     extras = {
         name: [item for item in elements if _matches(item, filt) and len(_points(item)) >= 2]
@@ -601,15 +618,41 @@ def _places_from(
     }
     urban = [item for item in elements if _is_urban(item) and _points(item)]
     urban_point = _mean_point([point for item in urban for point in _points(item)])
+    radius = None
+    lat, lon = _points(subjects[0])[0]
+    if scope.kind == _KIND_AROUND_POINT and scope.center is not None:
+        lat, lon = scope.center.lat, scope.center.lon
+        radius = scope.radius_m
+    projector = local_projector(lon, lat)
+    lines: dict[int, BaseGeometry] = {}
+    for way in chain(subjects, references, others, *extras.values()):
+        if id(way) in lines:
+            continue
+        _check_call_control()
+        line = LineString([(x, y) for y, x in _points(way)])
+        if line.bounds[2] - line.bounds[0] > 180:
+            line = unwrap_longitudes(line, lon)
+        # Densify long geographic edges before projection. A repeated single
+        # coordinate can still give a valid distance but has no edge to divide.
+        step = max(0.02, line.length / 16_384)
+        geometry = line.segmentize(step) if line.length else Point(line.coords[0])
+        lines[id(way)] = transform(projector.transform, geometry)
     places: list[dict[str, Any]] = []
     missing = 0
     for subject in subjects:
+        subject_line = lines[id(subject)]
+        if radius is not None:
+            subject_line = _inside_circle(subject_line, radius)
+            if subject_line.is_empty:
+                continue
         for reference in references:
+            _check_call_control()
             if _same(subject, reference):
                 continue
-            if _distance_m(_points(subject), _points(reference)) > within_m:
+            reference_line = lines[id(reference)]
+            if subject_line.distance(reference_line) > within_m:
                 continue
-            if also_filter and not _near_any(_points(subject), others, within_also_m):
+            if also_filter and not any(subject_line.distance(lines[id(item)]) <= within_also_m for item in others):
                 continue
             status = _screen(
                 subject=subject,
@@ -622,13 +665,16 @@ def _places_from(
                 also_name=also_name,
                 layout=layout,
                 dem=dem,
+                geometries=lines,
             )
             if status == "landuse_missing":
                 missing += 1
                 continue
             if status != "ok":
                 continue
-            places.append(_place(subject, reference))
+            match, _ = nearest_points(subject_line, reference_line)
+            match_lon, match_lat = projector.transform(match.x, match.y, direction=TransformDirection.INVERSE)
+            places.append(_place(subject, reference, (match_lat, match_lon)))
     return places, missing
 
 
@@ -644,17 +690,18 @@ def _screen(
     also_name: str,
     layout: Layout,
     dem: Any | None,
+    geometries: dict[int, BaseGeometry],
 ) -> str:
     lines = {
         subject_name: subject,
         reference_name: reference,
     }
     if also_name:
-        nearest = _nearest(reference, others)
+        nearest = _nearest(reference, others, geometries)
         if nearest is not None:
             lines[also_name] = nearest
     for name, pool in extras.items():
-        nearest = _nearest(subject, pool)
+        nearest = _nearest(subject, pool, geometries)
         if nearest is not None:
             lines[name] = nearest
     for rule in layout.bearings:
@@ -714,9 +761,7 @@ def _named_point(
     return _centroid(_points(way))
 
 
-def _place(subject: dict[str, Any], reference: dict[str, Any]) -> dict[str, Any]:
-    point = _centroid(_points(subject))
-    assert point is not None
+def _place(subject: dict[str, Any], reference: dict[str, Any], point: tuple[float, float]) -> dict[str, Any]:
     lat, lon = point
     return {
         "result_id": "place_0",
@@ -819,51 +864,40 @@ def _same(left: dict[str, Any], right: dict[str, Any]) -> bool:
     return left.get("type") == right.get("type") and left.get("id") == right.get("id")
 
 
-def _near_any(points: list[tuple[float, float]], ways: list[dict[str, Any]], meters: int) -> bool:
-    return any(_distance_m(points, _points(item)) <= meters for item in ways)
-
-
-def _nearest(anchor: dict[str, Any], ways: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _nearest(anchor: dict[str, Any], ways: list[dict[str, Any]], lines: dict[int, BaseGeometry]) -> dict[str, Any] | None:
     if not ways:
         return None
-    origin = _points(anchor)
-    return min(ways, key=lambda item: _distance_m(origin, _points(item)))
+    origin = lines[id(anchor)]
+    return min(ways, key=lambda item: origin.distance(lines[id(item)]))
 
 
-def _distance_m(left: list[tuple[float, float]], right: list[tuple[float, float]]) -> float:
-    if len(left) < 2 or len(right) < 2:
-        return math.inf
-    best = math.inf
-    for poly, other in ((left, right), (right, left)):
-        for index in range(len(other) - 1):
-            _check_call_control()
-            for point in poly:
-                best = min(best, _point_segment_m(point, other[index], other[index + 1]))
-    return best
-
-
-def _point_segment_m(
-    point: tuple[float, float],
-    start: tuple[float, float],
-    end: tuple[float, float],
-) -> float:
-    lat0 = point[0]
-    px, py = _xy(point, lat0)
-    sx, sy = _xy(start, lat0)
-    ex, ey = _xy(end, lat0)
-    dx, dy = ex - sx, ey - sy
-    length_sq = dx * dx + dy * dy
-    if length_sq == 0:
-        return math.hypot(px - sx, py - sy)
-    ratio = max(0.0, min(1.0, ((px - sx) * dx + (py - sy) * dy) / length_sq))
-    return math.hypot(px - (sx + ratio * dx), py - (sy + ratio * dy))
-
-
-def _xy(point: tuple[float, float], lat0: float) -> tuple[float, float]:
-    return (
-        math.radians(point[1]) * 6_371_000.0 * math.cos(math.radians(lat0)),
-        math.radians(point[0]) * 6_371_000.0,
-    )
+def _inside_circle(line: BaseGeometry, radius_m: int) -> BaseGeometry:
+    """Clip projected subject segments to the disk; a tangent touch counts as a point."""
+    # The projection is centered on the search point, so radial distances are WGS84 meters.
+    radius = radius_m + 1e-8  # Include the boundary despite projection roundoff.
+    coords = list(line.coords)
+    if all(math.hypot(x, y) <= radius for x, y in coords):
+        return line
+    pieces = []
+    for (x, y), (end_x, end_y) in zip(coords, coords[1:]):
+        dx, dy = end_x - x, end_y - y
+        length = math.hypot(dx, dy)
+        if length == 0:
+            if math.hypot(x, y) <= radius:
+                pieces.append(Point(x, y))
+            continue
+        ux, uy = dx / length, dy / length
+        along = -(x * ux + y * uy)
+        perpendicular = abs(x * uy - y * ux)
+        if perpendicular > radius:
+            continue
+        half_chord = math.sqrt((radius - perpendicular) * (radius + perpendicular))
+        start, end = max(0.0, along - half_chord), min(length, along + half_chord)
+        if start <= end:
+            first = (x + ux * start, y + uy * start)
+            last = (x + ux * end, y + uy * end)
+            pieces.append(Point(first) if first == last else LineString([first, last]))
+    return GeometryCollection(pieces)
 
 
 def _centroid(points: list[tuple[float, float]]) -> tuple[float, float] | None:
@@ -885,9 +919,12 @@ def _points(element: dict[str, Any]) -> list[tuple[float, float]]:
         if not isinstance(item, dict) or "lat" not in item or "lon" not in item:
             continue
         try:
-            points.append((float(item["lat"]), float(item["lon"])))
+            lat, lon = float(item["lat"]), float(item["lon"])
         except (TypeError, ValueError):
             continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return []
+        points.append((lat, lon))
     return points
 
 
@@ -900,11 +937,12 @@ def _load_elements(
     timeout_sec: int,
     limit: int,
     prefix: str = "",
+    tile_bbox: BBox | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """先一次下载。超时或服务器拒绝时，按类型分别下载，再交给本地筛选。"""
 
     try:
-        payload = _query(provider, ql, timeout_sec)
+        payload = _query(provider, ql, timeout_sec, tile_bbox=tile_bbox)
     except EngineUnavailableError as exc:
         if exc.error_code not in _DOWNLOAD_FALLBACK_CODES:
             raise
@@ -915,6 +953,7 @@ def _load_elements(
             timeout_sec=timeout_sec,
             limit=limit,
             prefix=prefix,
+            tile_bbox=tile_bbox,
         )
     return _elements(payload), ql
 
@@ -927,6 +966,7 @@ def _load_elements_separately(
     timeout_sec: int,
     limit: int,
     prefix: str,
+    tile_bbox: BBox | None,
 ) -> tuple[list[dict[str, Any]], str]:
     elements: list[dict[str, Any]] = []
     last_ql = ""
@@ -934,7 +974,7 @@ def _load_elements_separately(
         if not item:
             continue
         last_ql = _bundle_ql([item], spatial, timeout_sec=timeout_sec, limit=limit, prefix=prefix)
-        payload = _query(provider, last_ql, timeout_sec)
+        payload = _query(provider, last_ql, timeout_sec, tile_bbox=tile_bbox)
         got = _elements(payload)
         if len(got) >= limit:
             return got, last_ql
@@ -967,18 +1007,15 @@ def _bbox_filter(bounds: BBox) -> str:
     )
 
 
-def _query(provider: Any, ql: str, timeout_sec: int) -> dict[str, Any]:
-    payload = provider.query(OsmQueryRequest(ql=ql, timeout_sec=float(timeout_sec), operation="near"))
+def _query(provider: Any, ql: str, timeout_sec: int, *, tile_bbox: BBox | None = None) -> dict[str, Any]:
+    payload = provider.query(OsmQueryRequest(ql=ql, timeout_sec=float(timeout_sec), operation="near", tile_bbox=tile_bbox))
     if not isinstance(payload, dict):
         raise EngineUnavailableError("Overpass 回执不是 JSON 对象")
     return payload
 
 
 def _elements(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = payload.get("elements")
-    if not isinstance(raw, list):
-        return []
-    return [item for item in raw if isinstance(item, dict)]
+    return [item for item in _require_elements(payload) if isinstance(item, dict)]
 
 
 def _span_m(bounds: BBox) -> float:

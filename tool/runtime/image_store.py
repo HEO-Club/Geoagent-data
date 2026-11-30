@@ -251,11 +251,45 @@ def _file_suffix(suffix: str) -> str:
     return normalized
 
 
+def to_display_depth(image: PILImage) -> PILImage:
+    """Map unsigned 16-bit grayscale samples onto the 8-bit display range."""
+    if not image.mode.startswith("I;16") and not (image.mode == "I" and image.format == "PNG"):
+        return image
+    import numpy as np
+    from PIL import Image
+
+    samples = np.asarray(image)
+    levels = ((np.arange(65536, dtype=np.uint32) + 128) // 257).astype(np.uint8)
+    gray = Image.fromarray(levels[samples])
+    key = image.info.get("transparency")
+    if isinstance(key, int):
+        # Compare original samples before quantizing, since adjacent values may map to the same gray.
+        gray.putalpha(Image.fromarray(np.where(samples == key, np.uint8(0), np.uint8(255))))
+    gray.info.update({k: v for k, v in image.info.items() if k != "transparency"})
+    return gray
+
+
+def to_opaque_rgb(image: PILImage) -> PILImage:
+    """Render transparent pixels on the neutral background used for JPEG delivery."""
+    from PIL import Image
+
+    image = to_display_depth(image)
+    if "A" not in image.getbands() and "transparency" not in image.info:
+        return image.convert("RGB")
+    rgba = image.convert("RGBA")
+    rgb = Image.new("RGB", rgba.size, (128, 128, 128))
+    rgb.paste(rgba, mask=rgba.getchannel("A"))
+    return rgb
+
+
 def _save_pil(image: PILImage, path: Path, suffix: str) -> None:
     fmt = _FORMAT_BY_SUFFIX.get(_file_suffix(suffix), "PNG")
     payload = image
-    if fmt == "JPEG" and payload.mode in {"RGBA", "LA", "P"}:
+    if fmt == "JPEG" and (payload.mode not in {"RGB", "L", "CMYK"} or "transparency" in payload.info):
+        payload = to_opaque_rgb(payload)
+    elif fmt == "PNG" and payload.mode == "CMYK":
         payload = payload.convert("RGB")
+        payload.info.pop("icc_profile", None)  # The original profile describes CMYK channels.
     elif payload.mode == "P":
         payload = payload.convert("RGBA" if "transparency" in payload.info else "RGB")
     save_kwargs: dict[str, object] = {}

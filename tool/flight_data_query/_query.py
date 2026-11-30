@@ -43,7 +43,7 @@ _DEFAULT_TOKEN_ENDPOINT = (
     "https://auth.opensky-network.org/auth/realms/opensky-network"
     "/protocol/openid-connect/token"
 )
-_METERS_PER_DEG_LAT = 111_320.0
+_EARTH_RADIUS_M = 6_371_008.8
 _MAX_FLIGHT_WINDOW_SEC = 2 * 24 * 3600
 _STATE_LOOKBACK_AUTH_SEC = 3600
 _TRACK_LOOKBACK_SEC = 30 * 24 * 3600
@@ -222,7 +222,7 @@ class OpenSkyProvider:
         if time_unix is not None:
             params["time"] = str(time_unix)
         payload = self._get("/states/all", params, empty_on_404="object")
-        return payload if isinstance(payload, dict) else {"time": time_unix, "states": None}
+        return payload if isinstance(payload, dict) else {"states": None}
 
     def fetch_track(self, *, icao24: str, time_unix: int) -> dict[str, Any]:
         payload = self._get(
@@ -345,6 +345,7 @@ def _run_search(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observati
         raise FlightInputError("航班号或 icao24 查询需要机场、航线或区域", "missing_input")
     provider = _resolve_provider(ctx)
     now = _utcnow()
+    applied = _applied_selector(selector)
     if selector.airports or selector.route:
         window = selector.window
         if window is None:
@@ -357,8 +358,8 @@ def _run_search(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observati
         assert selector.location is not None
         snapshot = _snapshot_time(selector.window, now)
         time_unix = _state_time_param(provider, snapshot, now)
-        raw_states = provider.fetch_states(bbox=selector.location.bbox, time_unix=time_unix)
-        items = _normalize_states(raw_states, selector.flight_number)
+        items, times = _fetch_states_in_area(provider, selector.location, time_unix, selector.flight_number)
+        applied.update(_snapshot_metadata(snapshot, times))
         if selector.icao24:
             items = [item for item in items if item.get("icao24") == selector.icao24]
         record_kind = _RECORD_SNAPSHOT
@@ -367,7 +368,7 @@ def _run_search(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observati
         operation=_OP_SEARCH,
         record_kind=record_kind,
         body={payload_key: items},
-        applied=_applied_selector(selector),
+        applied=applied,
         ctx=ctx,
         extra_assumptions=(
             "est_departure_airport / est_arrival_airport 是 ADS-B 估计，不是计划时刻表",
@@ -381,36 +382,32 @@ def _run_track(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observatio
     now = _utcnow()
     icao24 = selector.icao24
     tracks: list[dict[str, Any]] = []
-    if icao24:
+    if icao24 and not (selector.airports or selector.route or selector.location):
         when = _track_time(selector.window, now)
         _ensure_track_lookback(provider, when, now)
-        tracks.append(_normalize_track(provider.fetch_track(icao24=icao24, time_unix=_unix(when))))
-    elif selector.flight_number and (selector.airports or selector.route):
+        _append_track(tracks, provider, icao24, _unix(when), selector.flight_number)
+    elif (icao24 or selector.flight_number) and (selector.airports or selector.route):
         window = selector.window
         if window is None:
             raise FlightInputError("按航班号查航迹需要 date", "missing_input")
         flights = _search_airport_flights(provider, selector, window)
-        tracks.extend(_tracks_for_flights(provider, flights, window, now))
-    elif selector.flight_number and selector.location is not None:
+        tracks.extend(_tracks_for_flights(provider, flights, window, now, selector.flight_number))
+    elif (icao24 or selector.flight_number) and selector.location is not None:
         snapshot = _snapshot_time(selector.window, now)
         time_unix = _state_time_param(provider, snapshot, now)
-        states = _normalize_states(
-            provider.fetch_states(bbox=selector.location.bbox, time_unix=time_unix),
-            selector.flight_number,
-        )
-        tracks.extend(_tracks_for_states(provider, states, snapshot, now))
+        states, _ = _fetch_states_in_area(provider, selector.location, time_unix, selector.flight_number)
+        if icao24:
+            states = [item for item in states if item.get("icao24") == icao24]
+        tracks.extend(_tracks_for_states(provider, states, snapshot, now, selector.flight_number))
     elif selector.location is not None:
         snapshot = _snapshot_time(selector.window, now)
         time_unix = _state_time_param(provider, snapshot, now)
-        aircraft = _normalize_states(
-            provider.fetch_states(bbox=selector.location.bbox, time_unix=time_unix),
-            None,
-        )
+        aircraft, times = _fetch_states_in_area(provider, selector.location, time_unix)
         return _finish(
             operation=_OP_TRACK,
             record_kind=_RECORD_SNAPSHOT,
             body={"aircraft": aircraft, "count": len(aircraft)},
-            applied=_applied_selector(selector),
+            applied={**_applied_selector(selector), **_snapshot_metadata(snapshot, times)},
             ctx=ctx,
             extra_assumptions=("仅区域、无航班标识时返回状态快照，不是连续航迹",),
         )
@@ -439,14 +436,11 @@ def _run_nearby(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observati
     now = _utcnow()
     snapshot = _snapshot_time(window, now)
     time_unix = _state_time_param(provider, snapshot, now)
-    aircraft = _normalize_states(
-        provider.fetch_states(bbox=location.bbox, time_unix=time_unix),
-        None,
-    )
+    aircraft, times = _fetch_states_in_area(provider, location, time_unix)
     applied: dict[str, Any] = {
         "area": location.applied,
         "time_range": _window_applied(window),
-        "snapshot_time": snapshot.isoformat().replace("+00:00", "Z"),
+        **_snapshot_metadata(snapshot, times),
     }
     if inputs.get("radius_km") not in (None, ""):
         applied["radius_km"] = _as_float(inputs.get("radius_km"))
@@ -456,7 +450,7 @@ def _run_nearby(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observati
         body={"count": len(aircraft), "aircraft": aircraft, "time": applied["snapshot_time"]},
         applied=applied,
         ctx=ctx,
-        extra_assumptions=("这是指定时刻的状态向量快照，不是时段内流量积分",),
+        extra_assumptions=("状态向量的快照时刻取自 OpenSky 响应中的 time 字段",),
         location_applied=location.applied,
     )
 
@@ -477,6 +471,48 @@ class _ResolvedLocation:
     center: GeoPoint
     bbox: BBox
     applied: dict[str, Any]
+    radius_m: int | None
+
+
+def _snapshot_metadata(requested: datetime, times: list[str | None]) -> dict[str, Any]:
+    multiple_times = len(set(times)) > 1
+    fields: dict[str, Any] = {"requested_snapshot_time": requested.isoformat().replace("+00:00", "Z"),
+                              "snapshot_time": None if multiple_times else times[0]}
+    if multiple_times:
+        fields["snapshot_times"] = times
+    return fields
+
+
+def _fetch_states_in_area(provider: FlightArchiveProvider, location: _ResolvedLocation, time_unix: int | None,
+                          flight_number: str | None = None) -> tuple[list[dict[str, Any]], list[str | None]]:
+    bbox = location.bbox
+    boxes = [bbox]
+    if bbox.west > bbox.east:  # OpenSky boxes cannot cross the antimeridian.
+        boxes = [BBox(bbox.west, bbox.south, 180, bbox.north), BBox(-180, bbox.south, bbox.east, bbox.north)]
+    rows = []
+    times = []
+    for bounds in boxes:
+        raw = provider.fetch_states(bbox=bounds, time_unix=time_unix)
+        try:
+            reported_time = _iso_unix(_as_int(raw.get("time")))
+        except (ValueError, OverflowError, OSError):
+            reported_time = None
+        times.append(reported_time)
+        for row in _normalize_states(raw, flight_number):
+            row["snapshot_time"] = reported_time
+            rows.append(row)
+    if location.radius_m is None:
+        return rows, times
+    lat = math.radians(location.center.lat)
+
+    def in_radius(row: dict[str, Any]) -> bool:
+        other = math.radians(row["lat"])
+        dlon = math.radians(row["lon"] - location.center.lon)
+        h = math.sin((other - lat) / 2) ** 2 + math.cos(lat) * math.cos(other) * math.sin(dlon / 2) ** 2
+        meters = 2 * _EARTH_RADIUS_M * math.asin(math.sqrt(min(1.0, max(0.0, h))))
+        return meters <= location.radius_m
+
+    return [row for row in rows if in_radius(row)], times
 
 def _parse_selector(
     inputs: dict[str, Any],
@@ -484,11 +520,17 @@ def _parse_selector(
     *,
     require_any: bool,
 ) -> _Selector:
-    location = None
-    if _filled(inputs.get("area")):
-        location = _require_location(inputs.get("area"), ctx, radius_km=None)
     airports = _parse_airports(inputs.get("airports"))
     route = _parse_route(inputs.get("route"))
+    location = None
+    if _filled(inputs.get("area")):
+        if airports or route:
+            raise FlightInputError(
+                "机场或航线记录不含完整飞行路径，无法同时按 area 筛选。"
+                "请单独查询机场或航线记录，或按 area 查询区域内的航空器。",
+                "unsupported_filter",
+            )
+        location = _require_location(inputs["area"], ctx, radius_km=None)
     flight_number = _normalize_callsign(inputs.get("flight_number"))
     icao24 = _parse_icao24(inputs.get("icao24"))
     window = None
@@ -573,18 +615,19 @@ def _tracks_for_flights(
     flights: list[dict[str, Any]],
     window: TimeWindow,
     now: datetime,
+    flight_number: str | None,
 ) -> list[dict[str, Any]]:
     when = _track_time(window, now)
     _ensure_track_lookback(provider, when, now)
     tracks: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    # _search_airport_flights already merges duplicate arrival/departure
+    # records by (icao24, first_seen). One aircraft can fly several legs.
     for flight in flights:
         icao24 = str(flight.get("icao24") or "")
-        if not icao24 or icao24 in seen:
+        if not icao24:
             continue
-        seen.add(icao24)
         stamp = _as_int(flight.get("first_seen_unix")) or _unix(when)
-        tracks.append(_normalize_track(provider.fetch_track(icao24=icao24, time_unix=stamp)))
+        _append_track(tracks, provider, icao24, stamp, flight_number)
     return tracks
 
 def _tracks_for_states(
@@ -592,6 +635,7 @@ def _tracks_for_states(
     states: list[dict[str, Any]],
     snapshot: datetime,
     now: datetime,
+    flight_number: str | None,
 ) -> list[dict[str, Any]]:
     _ensure_track_lookback(provider, snapshot, now)
     tracks: list[dict[str, Any]] = []
@@ -602,8 +646,20 @@ def _tracks_for_states(
             continue
         seen.add(icao24)
         stamp = _as_int(row.get("last_contact_unix")) or _unix(snapshot)
-        tracks.append(_normalize_track(provider.fetch_track(icao24=icao24, time_unix=stamp)))
+        _append_track(tracks, provider, icao24, stamp, flight_number)
     return tracks
+
+
+def _append_track(tracks: list[dict[str, Any]], provider: FlightArchiveProvider,
+                  icao24: str, stamp: int, flight_number: str | None) -> None:
+    raw = provider.fetch_track(icao24=icao24, time_unix=stamp)
+    if raw:  # An OpenSky 404 is translated to an empty object.
+        track = _normalize_track(raw)
+        if str(track.get("icao24") or "").lower() != icao24.lower():
+            return
+        if flight_number and _normalize_callsign(track.get("callsign")) != flight_number:
+            return
+        tracks.append(track)
 
 def _normalize_flight(raw: dict[str, Any]) -> dict[str, Any]:
     first_seen = _as_int(raw.get("firstSeen"))
@@ -748,25 +804,20 @@ def _require_location(
     radius_m = area.radius_m
     if extra_radius is not None:
         radius_m = int(round(extra_radius * 1000.0))
-    if center is not None and bbox is None:
+    if bbox is not None and center is None:
+        east = bbox.east + 360.0 if bbox.east < bbox.west else bbox.east
+        midpoint = (bbox.west + east) / 2.0
+        center = GeoPoint(
+            lat=(bbox.south + bbox.north) / 2.0,
+            lon=midpoint - 360.0 if midpoint > 180.0 else midpoint,
+        )
+    if center is not None and (bbox is None or extra_radius is not None):
         if radius_m is None:
             raise FlightInputError(
                 "需要 bbox 或中心点加半径；纯地名请先 geocode",
                 "missing_input",
             )
         bbox = _bbox_from_center(center, radius_m)
-    if bbox is not None and extra_radius is not None:
-        if center is None:
-            center = GeoPoint(
-                lat=(bbox.south + bbox.north) / 2.0,
-                lon=(bbox.west + bbox.east) / 2.0,
-            )
-        bbox = _bbox_from_center(center, int(round(extra_radius * 1000.0)))
-    if bbox is not None and center is None:
-        center = GeoPoint(
-            lat=(bbox.south + bbox.north) / 2.0,
-            lon=(bbox.west + bbox.east) / 2.0,
-        )
     if bbox is None or center is None:
         if area.text:
             raise FlightInputError(
@@ -783,7 +834,9 @@ def _require_location(
     }
     if area.applied is not None and not isinstance(area.applied, dict):
         applied["text"] = area.applied
-    return _ResolvedLocation(center=center, bbox=bbox, applied=applied)
+    if radius_m is not None:
+        applied.update(lat=center.lat, lon=center.lon, radius_m=radius_m)
+    return _ResolvedLocation(center=center, bbox=bbox, applied=applied, radius_m=radius_m)
 
 def _resolve_area(raw: Any, ctx: RuntimeContext | None) -> Any:
     if raw is None or raw == "" or raw == "$active_area":
@@ -813,11 +866,11 @@ def _parse_area(raw: Any) -> ParsedArea:
         return ParsedArea(unsupported=raw)
     if isinstance(raw, dict):
         bbox = _bbox_from_mapping(raw)
-        if bbox is not None:
-            return ParsedArea(bbox=bbox, applied=_bbox_applied(bbox))
         center = _center_from_mapping(raw)
+        radius_raw = raw.get("radius_m", raw.get("radius", raw.get("radius_km")))
+        if bbox is not None and (center is None or radius_raw in (None, "")):
+            return ParsedArea(bbox=bbox, applied=_bbox_applied(bbox))
         if center is not None:
-            radius_raw = raw.get("radius_m", raw.get("radius", raw.get("radius_km")))
             radius: int | None = None
             if radius_raw not in (None, ""):
                 parsed = _as_float(radius_raw)
@@ -1084,15 +1137,15 @@ def _extras(ctx: RuntimeContext | None) -> dict[str, Any]:
     return ctx.extras
 
 def _bbox_from_center(center: GeoPoint, radius_m: int) -> BBox:
-    dlat = radius_m / _METERS_PER_DEG_LAT
-    cos_lat = math.cos(math.radians(center.lat))
-    dlon = radius_m / (_METERS_PER_DEG_LAT * max(abs(cos_lat), 1e-6))
-    return BBox(
-        west=max(-180.0, center.lon - dlon),
-        south=max(-90.0, center.lat - dlat),
-        east=min(180.0, center.lon + dlon),
-        north=min(90.0, center.lat + dlat),
-    )
+    angular = radius_m / _EARTH_RADIUS_M
+    south = max(-90.0, center.lat - math.degrees(angular))
+    north = min(90.0, center.lat + math.degrees(angular))
+    if south == -90.0 or north == 90.0:
+        return BBox(-180.0, south, 180.0, north)
+    dlon = math.degrees(math.asin(min(1.0, math.sin(angular) / math.cos(math.radians(center.lat)))))
+    west = (center.lon - dlon + 180) % 360 - 180
+    east = (center.lon + dlon + 180) % 360 - 180
+    return BBox(west, south, east, north)
 
 def _bbox_from_mapping(raw: dict[str, Any]) -> BBox | None:
     bbox = raw.get("bbox")

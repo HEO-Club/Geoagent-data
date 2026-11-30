@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from typing import Any
+
+from shapely import get_parts
+from shapely.geometry import LineString, Point, Polygon
 
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.osm_query._place import (
@@ -27,6 +31,7 @@ from tool.osm_query._query import (
     _parse_radius_m,
     _parse_tags,
     _provider_name,
+    _require_elements,
     _resolve_admin_scope,
     _resolve_provider,
     _resolve_scope,
@@ -105,7 +110,7 @@ def execute_near(
             reference=reference_name,
             also=also_name,
         )
-        # near scans overlapping tiles that can extend beyond the user's circle or box.
+        # Each near request routes on its actual tile, including any overlap padding.
         provider, scope, timeout_sec, limit = _bound_scope(parsed_inputs, ctx, tiled=True)
         found = search_places(
             provider=provider,
@@ -256,7 +261,8 @@ def execute_intersect(
         payload = provider.query(
             OsmQueryRequest(ql=ql, timeout_sec=float(timeout_sec), operation=_OP_INTERSECT)
         )
-        candidates = _intersections(payload, subject_filter=subject, reference_filter=reference, cluster_m=cluster_m)
+        candidates = _intersections(payload, subject_filter=subject, reference_filter=reference,
+                                    cluster_m=cluster_m, scope=scope)
         if limit is not None:
             candidates = candidates[:limit]
         parsed = {
@@ -426,20 +432,23 @@ def _intersections(
     subject_filter: str,
     reference_filter: str,
     cluster_m: int,
+    scope: QueryScope,
 ) -> list[dict[str, Any]]:
-    elements = payload.get("elements") if isinstance(payload, dict) else None
-    if not isinstance(elements, list):
-        return []
-    ways = [item for item in elements if isinstance(item, dict) and item.get("geometry")]
-    primary = [item for item in ways if _matches(item, subject_filter)]
-    secondary = [item for item in ways if item not in primary and _matches(item, reference_filter)]
-    if not secondary:
-        secondary = [item for item in ways if item not in primary]
+    elements = _require_elements(payload)
+    # The two Overpass output sets may contain the same OSM way.
+    ways = {item["id"]: item for item in elements if isinstance(item, dict) and
+            item.get("type") == "way" and isinstance(item.get("id"), int) and item.get("geometry")}
+    primary = {key: item for key, item in ways.items() if _matches(item, subject_filter)}
+    secondary = {key: item for key, item in ways.items() if _matches(item, reference_filter)}
+    overlapping_ids = primary.keys() & secondary.keys()
+    in_scope = _intersection_scope(scope)
     hits: list[tuple[float, float]] = []
-    for left in primary:
-        for right in secondary:
-            hits.extend(_line_crossings(left.get("geometry"), right.get("geometry")))
-    clustered = _cluster(hits, cluster_m)
+    for left_id, left in primary.items():
+        for right_id, right in secondary.items():
+            if left_id == right_id or (left_id > right_id and left_id in overlapping_ids and right_id in overlapping_ids):
+                continue
+            hits.extend(pt for pt in _line_crossings(left["geometry"], right["geometry"]) if in_scope(pt))
+    clustered = _cluster(list(dict.fromkeys(hits)), cluster_m, in_scope)
     rows: list[dict[str, Any]] = []
     for index, (lat, lon) in enumerate(clustered, start=1):
         rows.append(
@@ -451,6 +460,21 @@ def _intersections(
             }
         )
     return rows
+
+
+def _intersection_scope(scope: QueryScope) -> Callable[[tuple[float, float]], bool]:
+    if scope.bbox is not None:
+        box = scope.bbox
+        return lambda p: box.south <= p[0] <= box.north and box.west <= p[1] <= box.east
+    if scope.center is not None and scope.radius_m is not None:
+        origin = (scope.center.lat, scope.center.lon)
+        radius = scope.radius_m
+        return lambda p: _distance_m(origin, p) <= radius
+    if scope.polygon:
+        region = Polygon(scope.polygon)
+        return lambda p: region.covers(Point(p[1], p[0]))
+    # Named Overpass areas are server-side selectors without local boundary coordinates.
+    return lambda p: True
 
 
 def _matches(element: dict[str, Any], filters: str) -> bool:
@@ -469,37 +493,12 @@ def _line_crossings(left: Any, right: Any) -> list[tuple[float, float]]:
     right_points = _latlon(right)
     if len(left_points) < 2 or len(right_points) < 2:
         return []
-    lat0 = left_points[0][0]
-    kx = 111320 * math.cos(math.radians(lat0))
-    ky = 110540
-
-    def project(point: tuple[float, float]) -> tuple[float, float]:
-        return point[1] * kx, point[0] * ky
-
-    found: list[tuple[float, float]] = []
-    for start, end in zip(left_points, left_points[1:]):
-        p1, p2 = project(start), project(end)
-        for other_start, other_end in zip(right_points, right_points[1:]):
-            hit = _segment_cross(p1, p2, project(other_start), project(other_end))
-            if hit is not None:
-                found.append((hit[1] / ky, hit[0] / kx))
-    return found
-
-
-def _segment_cross(
-    p1: tuple[float, float],
-    p2: tuple[float, float],
-    p3: tuple[float, float],
-    p4: tuple[float, float],
-) -> tuple[float, float] | None:
-    determinant = (p2[0] - p1[0]) * (p4[1] - p3[1]) - (p2[1] - p1[1]) * (p4[0] - p3[0])
-    if abs(determinant) < 1e-9:
-        return None
-    along = ((p3[0] - p1[0]) * (p4[1] - p3[1]) - (p3[1] - p1[1]) * (p4[0] - p3[0])) / determinant
-    across = ((p3[0] - p1[0]) * (p2[1] - p1[1]) - (p3[1] - p1[1]) * (p2[0] - p1[0])) / determinant
-    if 0 <= along <= 1 and 0 <= across <= 1:
-        return (p1[0] + along * (p2[0] - p1[0]), p1[1] + along * (p2[1] - p1[1]))
-    return None
+    subject = LineString(left_points)
+    intersection = subject.intersection(LineString(right_points))
+    # Keep isolated intersections, including a shared endpoint. A shared stretch
+    # of road has no single crossing point. Preserve traversal order for limit.
+    points = [part for part in get_parts(intersection) if isinstance(part, Point) and not part.is_empty]
+    return [point.coords[0] for point in sorted(points, key=subject.project)]
 
 
 def _latlon(raw: Any) -> list[tuple[float, float]]:
@@ -511,12 +510,14 @@ def _latlon(raw: Any) -> list[tuple[float, float]]:
             continue
         lat = item.get("lat")
         lon = item.get("lon", item.get("lng"))
-        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        if (isinstance(lat, (int, float)) and isinstance(lon, (int, float))
+                and -90 <= lat <= 90 and -180 <= lon <= 180):
             points.append((float(lat), float(lon)))
     return points
 
 
-def _cluster(points: list[tuple[float, float]], radius_m: int) -> list[tuple[float, float]]:
+def _cluster(points: list[tuple[float, float]], radius_m: int,
+             in_scope: Callable[[tuple[float, float]], bool]) -> list[tuple[float, float]]:
     groups: list[dict[str, Any]] = []
     for lat, lon in points:
         for group in groups:
@@ -530,8 +531,8 @@ def _cluster(points: list[tuple[float, float]], radius_m: int) -> list[tuple[flo
                 group["count"] = count
                 break
         else:
-            groups.append({"center": (lat, lon), "count": 1})
-    return [group["center"] for group in groups]
+            groups.append({"center": (lat, lon), "first": (lat, lon), "count": 1})
+    return [g["center"] if in_scope(g["center"]) else g["first"] for g in groups]
 
 
 def _distance_m(origin: tuple[float, float], target: tuple[float, float]) -> float:

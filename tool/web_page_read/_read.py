@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import http.client
 import ipaddress
 import math
@@ -42,7 +43,6 @@ _DEFAULT_MAX_REDIRECTS = 5
 _DEFAULT_USER_AGENT = "geoagent-dataset/1.0 (web_page_read; local)"
 _EXCERPT_MAX = 8000
 _THIN_TEXT_CHARS = 500
-_SPA_TEXT_CHARS = 80
 _READER_HTTP = "http"
 _READER_PLAYWRIGHT = "playwright"
 _READER_INJECTED = "injected"
@@ -76,39 +76,53 @@ _EXTRACT_ALIASES = {
     "page_screenshot": "screenshot",
 }
 _SCREENSHOT_EXTRACT = "screenshot"
-_LOGIN_MARKERS = (
-    "please log in",
-    "please sign in",
-    "sign in to continue",
-    "log in to continue",
-    "登录后查看",
-    "请先登录",
-    "请登录后",
+_ARTICLE_TARGET = r"(?: (?:the (?:rest|remainder) of )?(?:this|the)(?: full)? (?:article|content|page|story))?"
+_LOGIN_GATE = re.compile(
+    r"(?:(?:please\s+)?(?:log|sign) in to (?:continue(?: reading)?|read|view|access)"
+    rf"{_ARTICLE_TARGET}|"
+    r"(?:请先?|需要)?登录(?:后|以|才能)(?:继续(?:阅读|访问)?|查看|阅读|访问)(?:全文|正文|本页|(?:全部|剩余|完整)内容)?)"
+    r"[.!。！…]*", re.IGNORECASE,
 )
-_CAPTCHA_MARKERS = (
-    "captcha",
-    "verify you are human",
-    "are you a robot",
-    "i'm not a robot",
-    "验证码",
-    "人机验证",
-)
-_PAYWALL_MARKERS = (
-    "paywall",
-    "subscribe to continue",
-    "subscribe to read",
-    "become a subscriber",
-    "付费墙",
-    "订阅后阅读",
-    "订阅后继续",
-)
-_JS_HINT_RE = re.compile(
-    r"enable javascript|please enable js|需要启用\s*javascript|enable js to",
+_CAPTCHA_PROMPT = re.compile(
+    r"^(?:(?:please\s+)?(?:verify (?:that )?you(?: are|'re) (?:a )?human|"
+    r"(?:enter|complete|solve) (?:the |this |a )?(?:re)?captcha)|"
+    r"are you a robot|i['’]m not a robot|"
+    r"(?:请先?|需要)(?:完成|通过|进行|输入)(?:(?:下列|以下|下方|图中)的?)?(?:人机验证|验证码)"
+    r"(?:(?:以|后)(?:继续|访问))?)"
+    r"(?=$|[\s,.!?。！？，：:])",
     re.IGNORECASE,
 )
-_SPA_ROOT_RE = re.compile(
-    r"""id=["'](?:root|app|__next)["']""",
+_CAPTCHA_LABELS = {"captcha", "recaptcha", "human verification", "验证码", "人机验证", "安全验证"}
+_CAPTCHA_CONTROL = re.compile(
+    r"""<(?:input|iframe|div)\b[^>]*\b(?:name|src|class|id)\s*=\s*["'][^"']*(?:captcha|cf-turnstile)""",
     re.IGNORECASE,
+)
+_SUBSCRIPTION_GATE = re.compile(
+    r"(?:(?:please )?(?:subscribe|become a subscriber) to (?:continue(?: reading)?|read|view|access)"
+    rf"{_ARTICLE_TARGET}|"
+    r"(?:请先?|需要)?订阅(?:后|以|才能)(?:继续(?:阅读)?|阅读|查看)(?:全文|正文|(?:全部|剩余|完整)内容)?)"
+    r"[.!。！…]*", re.IGNORECASE,
+)
+_JS_PROMPT = re.compile(
+    r"^(?:(?:please\s+|you need to\s+)?(?:enable|turn on)\s+(?:javascript|js)\b|"
+    r"javascript (?:is (?:required|disabled)|must be enabled)\b|(?:请(?:先)?|需要)?启用\s*javascript)",
+    re.IGNORECASE,
+)
+_JS_DEPENDENCY_NOTICE = re.compile(
+    r"(?:this (?:website|site|page|application|app) (?:requires|needs) javascript"
+    r"(?: to (?:work|run|load)(?: properly)?)?|"
+    r".+? (?:doesn['’]t|does not|won['’]t|will not|cannot) (?:work|run|load)(?: properly)? "
+    r"without javascript(?: (?:being )?enabled)?)[.!…]*", re.IGNORECASE,
+)
+_JS_FOLLOWUP = re.compile(r"(?:please )?enable it to continue[.!…]*", re.IGNORECASE)
+_JS_BODY_GATE = re.compile(
+    rf"(?:\s+(?:in order )?to (?:continue(?: reading)?|read|view|access){_ARTICLE_TARGET}|"
+    r"\s*(?:后|以|才能)(?:继续阅读|查看|阅读)(?:全文|正文|本页|剩余内容)?)[.!。！…]*",
+    re.IGNORECASE,
+)
+_LOADING_NOTICE = re.compile(
+    r"(?:loading(?: (?:the )?(?:page|content|article|data))?(?:[,，]?\s*please wait)?|please wait|"
+    r"(?:页面|网页|内容)?(?:正在)?加载(?:中)?|请稍候|请稍等)[\s.…!。！]*", re.IGNORECASE,
 )
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
 _META_CHARSET_RE = re.compile(
@@ -253,7 +267,7 @@ class HttpStaticReader:
             date=date,
             author=author,
             restriction=restriction,
-            needs_js=_needs_js(html, text) if restriction is None else False,
+            needs_js=_needs_js(text, title) if restriction is None else False,
             status=status,
             diagnostics=diagnostics,
         )
@@ -357,7 +371,7 @@ class PlaywrightPageReader:
             html = re.sub(r"<noscript\b[^>]*>[\s\S]*?</noscript>", "", html, flags=re.IGNORECASE)
             title, text, date, author = _extract_from_html(html)
             restriction = _detect_restriction(status=status, title=title, text=text, html=html)
-            needs_js = not restriction and (len(text.strip()) < _SPA_TEXT_CHARS or bool(_JS_HINT_RE.search(text)))
+            needs_js = not restriction and _needs_js(text, title)
             result = PageReadResult(
                 url=url, renderer=self.name, fetched_at=fetched_at, title=title, text=text,
                 date=date, author=author, restriction=restriction, needs_js=bool(needs_js),
@@ -461,7 +475,7 @@ def _claim_alternate(ref: Any, result_id: str | None, url: str, ctx: RuntimeCont
     if not origin_hosts:
         raise ReadInputError("来源补读编号无效或已经使用。", "invalid_fallback_ref")
     registry = ctx.extras.get("_web_search_results", {}) if ctx else {}
-    if not result_id or result_id not in registry or _url_from_result_id(result_id, ctx) != url:
+    if not result_id or result_id not in registry:
         raise ReadInputError("请用已登记的独立公开 HTML 来源的 result_id 补读。", "invalid_fallback_source")
     if _source_host(url) in origin_hosts:
         raise ReadInputError("该链接与原页来自同一主机，请选择其他独立来源。", "invalid_fallback_source")
@@ -539,6 +553,14 @@ def _parse_target(
     url = _parse_optional_url(raw_url)
     result_id = _parse_optional_result_id(raw_id)
     if url:
+        # Preserve explicit-URL precedence, but only credit a verified search hit.
+        if result_id:
+            try:
+                registered_url = _url_from_result_id(result_id, ctx)
+            except ReadInputError:
+                registered_url = None
+            if registered_url != url:
+                result_id = None
         return url, result_id
     if result_id:
         return _url_from_result_id(result_id, ctx), result_id
@@ -830,10 +852,18 @@ def _looks_like_html(content_type: str, body: bytes) -> bool:
         return True
     if lowered.startswith("application/pdf") or lowered.startswith("image/"):
         return False
-    head = body[:256].lstrip().lower()
-    return head.startswith(b"<!doctype html") or head.startswith(b"<html")
+    head = _decode_html(body[:256], content_type).lstrip().lower()
+    return head.startswith(("<!doctype html", "<html"))
 
 def _decode_html(body: bytes, content_type: str) -> str:
+    # A byte-order mark is authoritative, including when the server's charset disagrees.
+    # Check UTF-32 first since its little-endian mark starts with the UTF-16 mark.
+    if body.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return body.decode("utf-32", errors="replace")
+    if body.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return body.decode("utf-16", errors="replace")
+    if body.startswith(codecs.BOM_UTF8):
+        return body.decode("utf-8-sig", errors="replace")
     charset = _charset_from_header(content_type)
     if charset:
         try:
@@ -900,13 +930,32 @@ def _detect_restriction(
         return "denied"
     if status == 402:
         return "paywall"
-    blob = f"{title}\n{text}\n{_visible_head(html)}".lower()
-    if _contains_marker(blob, _CAPTCHA_MARKERS):
+    # A mention in an article or an optional form does not block the article.
+    # Look for a challenge addressed to the reader in the heading or opening.
+    body = text.strip() or _visible_head(_TITLE_RE.sub(" ", html)).strip()
+    heading = title.strip().casefold()
+    opening = body.splitlines()[0].strip() if body else ""
+    if opening.casefold() == heading and "\n" in body:
+        opening = body.split("\n", 1)[1].lstrip()
+    challenge_form = heading in _CAPTCHA_LABELS and len(body) < _THIN_TEXT_CHARS and _CAPTCHA_CONTROL.search(html)
+    if (_CAPTCHA_PROMPT.match(opening) or _CAPTCHA_PROMPT.match(heading)
+            or body.casefold() in _CAPTCHA_LABELS
+            or (not body and heading in _CAPTCHA_LABELS) or challenge_form):
         return "captcha"
-    if _contains_marker(blob, _PAYWALL_MARKERS):
-        return "paywall"
-    if _contains_marker(blob, _LOGIN_MARKERS):
-        return "login"
+    # A reader-facing prompt can also follow a public teaser. Match the full
+    # instruction so a comment login or a discussion of subscriptions stays readable.
+    for line in re.split(r"[\r\n]+|(?<=[.!?。！？])\s+", f"{title}\n{body}"):
+        line = line.strip()
+        if _LOGIN_GATE.fullmatch(line):
+            return "login"
+        if _SUBSCRIPTION_GATE.fullmatch(line):
+            return "paywall"
+    if len(body) < _THIN_TEXT_CHARS:
+        short_labels = {heading, body.casefold().rstrip(" .!。！…")}
+        if short_labels & {"please log in", "please sign in", "请先登录", "请登录"}:
+            return "login"
+        if short_labels & {"paywall", "付费墙", "become a subscriber"}:
+            return "paywall"
     return None
 
 def _visible_head(html: str) -> str:
@@ -915,16 +964,24 @@ def _visible_head(html: str) -> str:
     stripped = re.sub(r"<[^>]+>", " ", stripped)
     return re.sub(r"\s+", " ", stripped)[:2000]
 
-def _contains_marker(blob: str, markers: tuple[str, ...]) -> bool:
-    return any(marker in blob for marker in markers)
-
-def _needs_js(html: str, text: str) -> bool:
-    stripped = text.strip()
-    if _JS_HINT_RE.search(html) or _JS_HINT_RE.search(stripped):
-        return True
-    if _SPA_ROOT_RE.search(html) and len(stripped) < _THIN_TEXT_CHARS:
-        return True
-    return len(stripped) < _SPA_TEXT_CHARS
+def _needs_js(text: str, title: str = "") -> bool:
+    # Even a single address can be the complete body. Exclude loading notices
+    # and widget prompts before checking what was actually delivered.
+    sentences = re.split(r"[\r\n]+|(?<=[.!?])\s+|(?<=[。！？])", text.strip())
+    body = []
+    has_notice = False
+    for sentence in sentences:
+        sentence = sentence.strip()
+        prompt = _JS_PROMPT.match(sentence)
+        if prompt and _JS_BODY_GATE.fullmatch(sentence[prompt.end():]):
+            return True
+        if (prompt or _JS_DEPENDENCY_NOTICE.fullmatch(sentence)
+                or (has_notice and _JS_FOLLOWUP.fullmatch(sentence))
+                or _LOADING_NOTICE.fullmatch(sentence)):
+            has_notice = True
+        elif sentence:
+            body.append(sentence)
+    return not body or (has_notice and " ".join(body).casefold() == title.strip().casefold())
 
 def _to_observation(
     payload: PageReadResult,

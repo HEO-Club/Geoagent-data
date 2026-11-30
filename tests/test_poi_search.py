@@ -405,7 +405,7 @@ def test_active_area_context_is_resolved() -> None:
 
 def test_browse_paginates_previous_results_without_search() -> None:
     provider = FakePoiProvider()
-    previous = _sample_injected()
+    previous = {"operation": "poi_search", "applied": {"area": "郑州市"}, **_sample_injected()}
     observation = execute(
         "poi_search",
         "browse",
@@ -440,6 +440,8 @@ def test_browse_expand_calls_detail() -> None:
     assert provider.calls
     assert provider.calls[0].mode == "detail"
     assert provider.calls[0].poi_ids == "B000A83M61"
+    assert "area" not in observation.result["applied"]
+    assert observation.result["applied"]["unsupported"]["area"] == "郑州市"
 
 
 def test_allow_real_api_false_without_provider_is_unavailable() -> None:

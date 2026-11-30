@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from tool import execute
+from tool._http_safety import normalize_http_url
 from tool.contract import Observation, RuntimeContext
 from tool.web_search import _search as search_mod
 from tool.web_search._search import WebSearchRequest
@@ -524,6 +525,26 @@ def test_deepseek_applies_scoped_filters_and_preserves_search_handles(monkeypatc
     assert obs.result["applied"]["engine"] == "deepseek"
     assert obs.result["results"] == [{"title": "Park", "url": url, "snippet": "Visitor hours", "result_id": "ws_1"}]
     assert ctx.extras["_web_search_results"]["ws_1"]["url"] == url
+
+
+@pytest.mark.parametrize(("site", "returned_host", "http_host"), [
+    ("例子.中国", "news.xn--fsqu00a.xn--fiqs8s", "news.xn--fsqu00a.xn--fiqs8s"),
+    ("xn--fsqu00a.xn--fiqs8s", "news.例子.中国.", "news.xn--fsqu00a.xn--fiqs8s."),
+    ("faß.example", "xn--fa-hia.example", "xn--fa-hia.example"),
+    ("xn--fa-hia.example", "faß.example", "xn--fa-hia.example"),
+])
+def test_deepseek_scope_matches_equivalent_international_hosts(monkeypatch, site, returned_host, http_host):
+    url = f"https://{returned_host}/park"
+    hosts = [url, f"https://{returned_host.rstrip('.')}.example.net/", "https://fass.example/"]
+    monkeypatch.setattr(search_mod, "_http_json", lambda *args, **kwargs: {
+        "results": [{"url": link, "title": "Park"} for link in hosts],
+    })
+    ctx = RuntimeContext(extras={"web_search_engine": search_mod.DeepSeekSearchEngine("fixture")})
+    obs = _search(operation="site_search", inputs={"site": site}, ctx=ctx)
+    assert obs.ok, obs.error
+    assert [row["url"] for row in obs.result["results"]] == [url]
+    result_id = obs.result["results"][0]["result_id"]
+    assert normalize_http_url(ctx.extras["_web_search_results"][result_id]["url"]) == f"https://{http_host}/park"
 
 
 def test_deepseek_bounds_and_configuration_errors(monkeypatch):

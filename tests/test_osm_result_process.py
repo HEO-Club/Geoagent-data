@@ -222,6 +222,18 @@ def test_empty_filters_without_spatial_are_missing_input() -> None:
     assert observation.error_code == "missing_input"
 
 
+def test_wrapped_bbox_keeps_both_shores_and_interior_meridian() -> None:
+    points = [{"osm_type": "node", "osm_id": index, "geometry": {"type": "Point", "coordinates": [lon, 0]}}
+              for index, lon in enumerate([179.5, -179.5, 180, -180, 0, 179, -179], 1)]
+    for geometry in ([179, -1, -179, 1], {"west": 179, "south": -1, "east": -179, "north": 1}):
+        for relation, expected in [("within", {1, 2, 3, 4}), ("intersects", {1, 2, 3, 4, 6, 7})]:
+            obs = execute("osm_result_process", "filter", purpose="筛选日界线两侧", inputs={
+                "source_result": {"elements": points}, "filters": {"osm_type": "node"},
+                "spatial_filter": {"geometry": geometry, "relation": relation},
+            })
+            assert obs.ok and {el["osm_id"] for el in obs.result["elements"]} == expected
+
+
 def test_spatial_intersects_keeps_crossing_way() -> None:
     river = {
         "type": "LineString",
@@ -254,6 +266,18 @@ def test_spatial_near_keeps_nearby_point() -> None:
     assert observation.result is not None
     assert observation.result["kept"] == 1
     assert observation.result["elements"][0]["osm_id"] == 456
+
+
+def test_near_uses_ground_distance_across_the_dateline() -> None:
+    point = {"type": "Point", "coordinates": [179.9995, 0]}
+    crossing = {"type": "LineString", "coordinates": [[179.9998, 0], [-179.9998, 0]]}
+    source = {"elements": [{"geometry": point, "osm_id": 1, "osm_type": "node"},
+                           {"geometry": crossing, "osm_id": 2, "osm_type": "way"}]}
+    for threshold, expected in ((150, [1, 2]), (80, [2]), (10, [])):
+        near = {"geometry": [-179.9995, 0], "relation": "near", "distance_m": threshold}
+        filtered = _filter(inputs={"source_result": source, "filters": {}, "spatial_filter": near})
+        assert filtered.ok
+        assert [row["osm_id"] for row in filtered.result["elements"]] == expected
 
 
 def test_spatial_place_name_is_invalid() -> None:
@@ -329,6 +353,95 @@ def test_export_formats_and_include_geometry_false(tmp_path: Path) -> None:
     assert osm_root.tag == "osm"
     assert osm_root.find("way") is not None
     assert osm_obs.result["warnings"]
+
+
+def test_kml_preserves_exterior_and_interior_rings_of_each_polygon(tmp_path: Path) -> None:
+    outer = [[0, 0], [6, 0], [6, 6], [0, 6], [0, 0]]
+    hole = [[1, 1], [1, 2], [2, 2], [2, 1], [1, 1]]
+    island = [[8, 0], [9, 0], [9, 1], [8, 0]]
+    source = {"elements": [
+        {"osm_type": "relation", "osm_id": 1, "geometry": {"type": "Polygon", "coordinates": [outer, hole]}},
+        {"osm_type": "relation", "osm_id": 2, "geometry": {"type": "MultiPolygon",
+                                                         "coordinates": [[outer, hole], [island]]}},
+    ]}
+    result = _export(inputs={"source_result": source, "format": "kml"},
+                     ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path)}))
+    assert result.ok
+    kml = ET.parse(result.artifacts["export_path"])
+    standalone, multi = kml.findall(".//{*}Placemark")
+    first, second = multi.findall("{*}MultiGeometry/{*}Polygon")
+
+    def positions(polygon, boundary):
+        text = polygon.findtext(f"{{*}}{boundary}/{{*}}LinearRing/{{*}}coordinates")
+        return [[float(n) for n in coord.split(",")] for coord in text.split()] if text else []
+
+    for polygon in (standalone.find("{*}Polygon"), first):
+        assert positions(polygon, "outerBoundaryIs") == outer
+        assert positions(polygon, "innerBoundaryIs") == hole
+    assert positions(second, "outerBoundaryIs") == island
+    assert not positions(second, "innerBoundaryIs")
+
+
+def test_kml_preserves_multiline_segments_and_coordinate_order(tmp_path: Path) -> None:
+    segments = [[[13.4, 52.51], [13.401, 52.51]], [[13.401, 52.52], [13.402, 52.52]]]
+    feature = {"type": "Feature", "properties": {"osm_type": "relation", "osm_id": 6},
+               "geometry": {"type": "MultiLineString", "coordinates": segments}}
+    result = _export(inputs={"source_result": feature, "format": "kml", "include_geometry": True},
+                     ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path)}))
+    assert result.ok
+    tree = ET.parse(result.artifacts["export_path"])
+    lines = tree.findall(".//{*}Placemark/{*}MultiGeometry/{*}LineString/{*}coordinates")
+    assert [[[float(n) for n in coord.split(",")] for coord in line.text.split()] for line in lines] == segments
+
+
+def test_kml_preserves_nested_geometry_collection_members(tmp_path: Path) -> None:
+    collection = {"type": "GeometryCollection", "geometries": [
+        {"type": "LineString", "coordinates": [[1, 2], [3, 4]]},
+        {"type": "GeometryCollection", "geometries": [
+            {"type": "MultiPoint", "coordinates": [[5, 6], [7, 8]]}]}]}
+    result = _export(inputs={"format": "kml", "source_result": {"type": "Feature", "geometry": collection}},
+                     ctx=RuntimeContext(extras={"artifact_dir": str(tmp_path)}))
+    assert result.ok
+    kml = ET.parse(result.artifacts["export_path"])
+    assert kml.findtext(".//{*}MultiGeometry/{*}LineString/{*}coordinates") == "1.0,2.0 3.0,4.0"
+    assert [node.text for node in kml.findall(".//{*}Point/{*}coordinates")] == ["5.0,6.0", "7.0,8.0"]
+
+
+def test_spatial_filter_results_can_be_exported_by_reference(tmp_path: Path) -> None:
+    ctx = RuntimeContext(extras={"artifact_dir": str(tmp_path)})
+    source = {"elements": [_sample_elements()[0]]}
+    for geometry, expected_count in (([113.67, 34.89], 1), ([0, 0], 0)):
+        filtered = execute("spatial_filter", "geometry_filter", purpose="筛选道路", ctx=ctx,
+                           inputs={"source_result": source, "geometry": geometry, "relation": "near", "distance_m": 10})
+        assert filtered.ok and filtered.result["count"] == expected_count
+        for ref in ("$previous_tool_result", filtered.result["result_id"]):
+            ctx.previous_tool_result = filtered.result
+            exported = _export(inputs={"source_result": ref}, ctx=ctx)
+            assert exported.ok and exported.result["count"] == expected_count
+            features = json.loads(exported.result["payload"])["features"]
+            if expected_count:
+                road = features[0]
+                assert road["geometry"] == source["elements"][0]["geometry"]
+                assert road["properties"]["osm_id"] == 123
+                assert road["properties"]["tags"]["railway"] == "rail"
+            else:
+                assert features == []
+
+
+def test_closed_building_from_legacy_result_roundtrips_to_a_closed_osm_way() -> None:
+    ring = [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]
+    source = {"elements": [{"osm_type": "way", "osm_id": 10, "tags": {"building": "yes"}, "geometry": ring}]}
+    as_geojson = _export(inputs={"source_result": source, "format": "geojson"})
+    assert as_geojson.ok and as_geojson.result is not None
+    feature = as_geojson.result["geojson"]["features"][0]
+    assert feature["geometry"] == {"type": "Polygon", "coordinates": [ring]}
+
+    xml = _export(inputs={"source_result": source, "format": "osm_xml"})
+    assert xml.ok and xml.result is not None
+    root = ET.fromstring(xml.result["payload"])
+    refs = [item.attrib["ref"] for item in root.findall("way/nd")]
+    assert len(refs) == 5 and refs[0] == refs[-1]
+    assert len(root.findall("node")) == 4
 
 
 def test_csv_escapes_formula_like_cells(tmp_path: Path) -> None:

@@ -10,19 +10,22 @@ import statistics
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from io import BytesIO
 from http.client import HTTPException
 from typing import Any, Protocol, runtime_checkable
 
 from PIL import Image
+from shapely import contains_xy, intersects_xy
+from shapely.geometry import Polygon
 
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._http_retry import read_with_retry
 from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.runtime.geo import GEOD
 from tool.runtime.image_store import put_image
 
 _OP_WEATHER = "weather"
@@ -33,7 +36,7 @@ _CRS_WGS84 = "wgs84"
 _CRS_EPSG4326 = "EPSG:4326"
 _PROVIDER_OPENMETEO = "open-meteo"
 _PROVIDER_GIBS = "nasa_gibs"
-_DATA_ERA5 = "ERA5"
+_ARCHIVE_SOURCE = "Open-Meteo Archive"
 _DATA_TYPE_REANALYSIS = "reanalysis_grid"
 _DATA_TYPE_LAYER = "remote_sensing_layer"
 _EVIDENCE_SERIES = "time_series"
@@ -135,6 +138,9 @@ _VARIABLES: dict[str, VariableSpec] = {
         "precipitation_sum", "mm", "precipitation", om_daily="precipitation_sum",
         om_hourly="precipitation", aggregation="sum",
     ),
+    "rain_sum": VariableSpec(
+        "rain_sum", "mm", "rain", om_daily="rain_sum", om_hourly="rain", aggregation="sum",
+    ),
     "weather_code": VariableSpec(
         "weather_code", "wmo", "weather_code", om_daily="weather_code",
         om_hourly="weather_code", aggregation="mode",
@@ -148,7 +154,7 @@ _VARIABLES: dict[str, VariableSpec] = {
     ),
     "wind_speed_10m": VariableSpec(
         "wind_speed_10m", "km/h", "wind", om_daily="wind_speed_10m_max",
-        om_hourly="wind_speed_10m", aggregation="mean",
+        om_hourly="wind_speed_10m", aggregation="max",
     ),
     "snowfall_sum": VariableSpec(
         "snowfall_sum", "cm", "snowfall", om_daily="snowfall_sum",
@@ -167,10 +173,15 @@ _VARIABLE_ALIASES: dict[str, str] = {
     "temp": "temperature_2m_mean",
     "温度": "temperature_2m_mean",
     "precipitation": "precipitation_sum",
-    "rain": "precipitation_sum",
-    "rainfall": "precipitation_sum",
     "降水": "precipitation_sum",
-    "降雨": "precipitation_sum",
+    "降水量": "precipitation_sum",
+    "总降水": "precipitation_sum",
+    "总降水量": "precipitation_sum",
+    "rain": "rain_sum",
+    "rainfall": "rain_sum",
+    "降雨": "rain_sum",
+    "降雨量": "rain_sum",
+    "雨量": "rain_sum",
     "weather": "weather_code",
     "weathercode": "weather_code",
     "天气": "weather_code",
@@ -188,6 +199,7 @@ _VARIABLE_ALIASES: dict[str, str] = {
     "snowfall": "snowfall_sum",
     "snow": "snowfall_sum",
     "降雪": "snowfall_sum",
+    "降雪量": "snowfall_sum",
     "snow_depth": "snow_depth",
     "积雪深度": "snow_depth",
     "snow_cover": "snow_cover_fraction",
@@ -199,7 +211,7 @@ _VARIABLE_ALIASES: dict[str, str] = {
     "cloud_cover_fraction": "cloud_cover",
 }
 _DEFAULT_VARS: dict[str, tuple[str, ...]] = {
-    _OP_WEATHER: ("temperature_2m_mean", "precipitation_sum", "weather_code"),
+    _OP_WEATHER: ("temperature_2m_mean", "precipitation_sum", "weather_code", "rain_sum"),
     _OP_CLOUD: ("cloud_cover",),
     _OP_SNOW: ("snow_depth", "snowfall_sum", "snow_cover_fraction"),
 }
@@ -245,6 +257,11 @@ class BBox:
     east: float
     north: float
 
+    @property
+    def longitude_span(self) -> float:
+        east = self.east + 360.0 if self.east < self.west else self.east
+        return east - self.west
+
 @dataclass(frozen=True)
 class ParsedArea:
     """解析后的查询范围。"""
@@ -275,6 +292,7 @@ class SeriesRequest:
     daily: tuple[str, ...] = ()
     hourly: tuple[str, ...] = ()
     timezone: str = "GMT"
+    model: str | None = None
 
 @dataclass(frozen=True)
 class LayerFetchRequest:
@@ -339,26 +357,30 @@ class OpenMeteoArchiveProvider:
         self._user_agent = user_agent
 
     def fetch_series(self, request: SeriesRequest) -> dict[str, Any]:
-        params: dict[str, str] = {
+        endpoint = urllib.parse.urlsplit(self._endpoint)
+        params = dict(urllib.parse.parse_qsl(endpoint.query, keep_blank_values=True))
+        params.update({
             "latitude": f"{request.latitude:.6f}",
             "longitude": f"{request.longitude:.6f}",
             "start_date": request.start.isoformat(),
             "end_date": request.end.isoformat(),
             "timezone": request.timezone,
-        }
+        })
+        if request.model:
+            params["models"] = request.model
         if request.daily:
             params["daily"] = ",".join(request.daily)
         if request.hourly:
             params["hourly"] = ",".join(request.hourly)
         payload = _http_json(
-            _append_query(self._endpoint, urllib.parse.urlencode(params)),
+            endpoint._replace(query=urllib.parse.urlencode(params)).geturl(),
             headers={"Accept": "application/json", "User-Agent": self._user_agent},
             timeout_sec=self._timeout_sec,
             error_prefix="Open-Meteo Archive",
         )
         if not isinstance(payload, dict):
             raise EngineUnavailableError("Open-Meteo Archive 回执不是 JSON 对象")
-        return payload
+        return {**payload, "model_selection": params.get("models") or "best_match"}
 
 class NasaGibsWmsProvider:
     """NASA GIBS WMS GetMap 适配器。"""
@@ -385,6 +407,33 @@ class NasaGibsWmsProvider:
     def fetch_map(self, request: LayerFetchRequest) -> bytes:
         width = request.width or self._width
         height = request.height or self._height
+        bbox = request.bbox
+        if bbox.west > bbox.east:
+            west_piece = replace(bbox, east=180.0)
+            east_piece = replace(bbox, west=-180.0)
+            if not west_piece.longitude_span:
+                return self.fetch_map(replace(request, bbox=east_piece))
+            if not east_piece.longitude_span:
+                return self.fetch_map(replace(request, bbox=west_piece))
+            # WMS expects ordered bounds. Assemble the two sides in west-to-east order.
+            working_width = max(2, width)
+            left_width = round(working_width * west_piece.longitude_span / bbox.longitude_span)
+            left_width = min(max(1, left_width), working_width - 1)
+            canvas = Image.new("RGBA", (working_width, height))
+            for part, offset, pixels in ((west_piece, 0, left_width), (east_piece, left_width, working_width - left_width)):
+                raw = self.fetch_map(replace(request, bbox=part, width=pixels, height=height))
+                try:
+                    with Image.open(BytesIO(raw)) as tile:
+                        if tile.size != (pixels, height):
+                            raise EngineUnavailableError("NASA GIBS GetMap 分块图像尺寸与请求不符")
+                        canvas.paste(tile.convert("RGBA"), (offset, 0))
+                except OSError as exc:
+                    raise EngineUnavailableError("NASA GIBS GetMap 分块图像无法解码") from exc
+            stream = BytesIO()
+            if width != working_width:
+                canvas = canvas.resize((width, height), Image.Resampling.BOX)
+            canvas.save(stream, format="PNG")
+            return stream.getvalue()
         params: dict[str, str] = {
             "SERVICE": "WMS",
             "REQUEST": "GetMap",
@@ -459,6 +508,11 @@ def execute_refine_range(
         area = None
         if inputs.get("area") not in (None, ""):
             area = _parse_area(_resolve_area(inputs.get("area"), ctx))
+            if not _contains_series_location(area, session.location):
+                raise WeatherInputError(
+                    "已有气象时序只覆盖原查询点。请在目标范围重新查询气象数据后再筛选。",
+                    "area_mismatch",
+                )
         series, matched = _filter_series(session.series, window, condition)
         applied: dict[str, Any] = {
             "source_result": session.session_id,
@@ -519,20 +573,27 @@ def _execute_query(
         location = _resolve_location(inputs, ctx)
         window = _require_time_window(inputs.get("time_range"))
         specs = _parse_variables(inputs.get("variables"), operation)
-        want_series, want_layers = _backends_for(operation, inputs.get("provider"))
-        layer_names = _layer_names(operation, specs) if want_layers else ()
+        allow_series, allow_layers = _backends_for(operation, inputs.get("provider"), specs)
+        om_specs = [spec for spec in specs if allow_series and (spec.om_daily or spec.om_hourly)]
+        layer_specs = [spec for spec in specs if allow_layers and spec.layer]
+        incompatible = [spec.name for spec in specs if spec not in om_specs and spec not in layer_specs]
+        if incompatible and (inputs.get("variables") or not (om_specs or layer_specs)):
+            raise WeatherInputError(
+                f"所选气象数据源无法提供 {', '.join(incompatible)}，请调整 provider 或 variables", "invalid_input"
+            )
+        specs = [spec for spec in specs if spec in om_specs or spec in layer_specs]
+        layer_names = tuple(dict.fromkeys(spec.layer for spec in layer_specs))
+        want_series, want_layers = bool(om_specs), bool(layer_names)
         series_block: dict[str, Any] | None = None
         layers: list[dict[str, Any]] = []
         layer_errors: list[dict[str, str]] = []
         artifacts: dict[str, Any] = {}
         if want_series:
-            om_specs = [spec for spec in specs if spec.om_daily or spec.om_hourly]
-            if om_specs:
-                series_provider = _resolve_timeseries_provider(ctx)
-                series_request = _series_request(location, window, om_specs)
-                payload = series_provider.fetch_series(series_request)
-                series_block = _normalize_series(payload, om_specs, window)
-        if want_layers and layer_names:
+            series_provider = _resolve_timeseries_provider(ctx)
+            series_request = _series_request(location, window, om_specs, inputs.get("provider"))
+            payload = series_provider.fetch_series(series_request)
+            series_block = _normalize_series(payload, om_specs, window)
+        if want_layers:
             layer_provider = _resolve_layer_provider(ctx)
             captured_on = window.start
             image_ids: list[str] = []
@@ -627,18 +688,24 @@ def _resolve_location(inputs: dict[str, Any], ctx: RuntimeContext | None) -> _Re
     bbox = area.bbox
     if bbox is None and area.polygon is not None:
         bbox = _bbox_from_polygon(area.polygon)
-        if center is None:
-            center = GeoPoint(
-                lat=(bbox.south + bbox.north) / 2.0,
-                lon=(bbox.west + bbox.east) / 2.0,
-            )
+        if len(area.polygon) < 3:
+            raise WeatherInputError("气象查询多边形至少需要三个顶点", "invalid_area")
+        polygon = Polygon(_continuous_ring(area.polygon))
+        if not polygon.is_valid or polygon.area == 0:
+            raise WeatherInputError("气象查询多边形无效", "invalid_area")
+        west, south, east, north = polygon.bounds
+        lon, lat = (west + east) / 2, (south + north) / 2
+        if not contains_xy(polygon, lon, lat):
+            interior = polygon.representative_point()
+            lon, lat = interior.x, interior.y
+        center = GeoPoint(lat=lat, lon=_wrap_lon(lon))
     radius = area.radius_m if area.radius_m is not None else _DEFAULT_SEARCH_RADIUS_M
     if center is not None and bbox is None:
         bbox = _bbox_from_center(center, radius)
     if bbox is not None and center is None:
         center = GeoPoint(
             lat=(bbox.south + bbox.north) / 2.0,
-            lon=(bbox.west + bbox.east) / 2.0,
+            lon=_wrap_lon(bbox.west + bbox.longitude_span / 2.0),
         )
     if bbox is None or center is None:
         if area.text:
@@ -792,19 +859,28 @@ def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
         return None
     return tuple(points)
 
+def _wrap_lon(lon: float) -> float:
+    return lon if -180.0 <= lon <= 180.0 else (lon + 180.0) % 360.0 - 180.0
+
+def _continuous_ring(points: tuple[tuple[float, float], ...]) -> list[tuple[float, float]]:
+    coordinates = [points[0]]
+    for lon, lat in points[1:]:
+        previous = coordinates[-1][0]
+        coordinates.append((previous + _wrap_lon(lon - previous), lat))
+    return coordinates
+
 def _bbox_from_polygon(points: tuple[tuple[float, float], ...]) -> BBox:
-    lons = [point[0] for point in points]
-    lats = [point[1] for point in points]
-    return BBox(west=min(lons), south=min(lats), east=max(lons), north=max(lats))
+    lons, lats = zip(*_continuous_ring(points))
+    return BBox(west=_wrap_lon(min(lons)), south=min(lats), east=_wrap_lon(max(lons)), north=max(lats))
 
 def _bbox_from_center(center: GeoPoint, radius_m: int) -> BBox:
     lat_delta = radius_m / _METERS_PER_DEG_LAT
     cos_lat = math.cos(math.radians(center.lat))
     lon_delta = radius_m / (_METERS_PER_DEG_LAT * max(abs(cos_lat), 1e-6))
     return BBox(
-        west=max(-180.0, center.lon - lon_delta),
+        west=-180.0 if lon_delta >= 180.0 else _wrap_lon(center.lon - lon_delta),
         south=max(-90.0, center.lat - lat_delta),
-        east=min(180.0, center.lon + lon_delta),
+        east=180.0 if lon_delta >= 180.0 else _wrap_lon(center.lon + lon_delta),
         north=min(90.0, center.lat + lat_delta),
     )
 
@@ -830,6 +906,22 @@ def _location_payload(location: _ResolvedLocation) -> dict[str, Any]:
     if location.area.applied is not None:
         payload["area"] = location.area.applied
     return payload
+
+def _contains_series_location(area: ParsedArea, location: dict[str, Any]) -> bool:
+    lon, lat = _as_float(location.get("lon")), _as_float(location.get("lat"))
+    if lon is None or lat is None:
+        return False
+    if area.bbox is not None:
+        box = area.bbox
+        return (lon - box.west) % 360.0 <= box.longitude_span and box.south <= lat <= box.north
+    if area.polygon is not None and len(area.polygon) >= 3:
+        polygon = Polygon(_continuous_ring(area.polygon))
+        west = polygon.bounds[0]
+        return polygon.is_valid and bool(intersects_xy(polygon, west + (lon - west) % 360.0, lat))
+    if area.center is not None:
+        _, _, distance = GEOD.inv(lon, lat, area.center.lon, area.center.lat)
+        return distance <= (area.radius_m or 0)
+    return False
 
 def _require_time_window(raw: Any) -> TimeWindow:
     if raw in (None, ""):
@@ -937,7 +1029,7 @@ def _parse_variables(raw: Any, operation: str) -> list[VariableSpec]:
     for name in names:
         canonical = _canonical_variable(name)
         if canonical is None:
-            continue
+            raise WeatherInputError(f"variables 无法映射到已知气象变量: {name}", "invalid_input")
         if canonical in seen:
             continue
         seen.add(canonical)
@@ -989,11 +1081,10 @@ def _is_cloud_fraction_token(raw: str) -> bool:
     lowered = raw.strip().lower().replace(" ", "_")
     return lowered in {"cloud_fraction", "cloud_cover_fraction", "云量比例"}
 
-def _backends_for(operation: str, raw_provider: Any) -> tuple[bool, bool]:
+def _backends_for(operation: str, raw_provider: Any, specs: list[VariableSpec]) -> tuple[bool, bool]:
     if raw_provider in (None, ""):
-        if operation == _OP_WEATHER:
-            return True, False
-        return True, True
+        requires_layers = any(spec.layer and not (spec.om_daily or spec.om_hourly) for spec in specs)
+        return True, operation != _OP_WEATHER or requires_layers
     if not isinstance(raw_provider, str):
         raise WeatherInputError("provider 必须是字符串", "unsupported_provider")
     name = raw_provider.strip().lower().replace(" ", "_")
@@ -1002,17 +1093,6 @@ def _backends_for(operation: str, raw_provider: Any) -> tuple[bool, bool]:
     if name in _GIBS_ALIASES:
         return False, True
     raise EngineUnavailableError(f"未知 weather provider: {raw_provider}", "unsupported_provider")
-
-def _layer_names(operation: str, specs: list[VariableSpec]) -> tuple[str, ...]:
-    names: list[str] = []
-    for spec in specs:
-        if spec.layer and spec.layer not in names:
-            names.append(spec.layer)
-    if names:
-        return tuple(names)
-    if operation == _OP_SNOW:
-        return (_GIBS_SNOW_LAYER,)
-    return (_GIBS_CLOUD_LAYER,)
 
 def _layer_kind(layer_name: str) -> str:
     if layer_name == _GIBS_SNOW_LAYER:
@@ -1025,24 +1105,19 @@ def _series_request(
     location: _ResolvedLocation,
     window: TimeWindow,
     specs: list[VariableSpec],
+    provider: str | None,
 ) -> SeriesRequest:
-    span = (window.end - window.start).days + 1
-    use_hourly = span <= _HOURLY_SPAN_DAYS and any(spec.om_hourly and not spec.om_daily for spec in specs)
-    if not use_hourly and any(spec.om_hourly and not spec.om_daily for spec in specs):
-        use_hourly = True
     daily: list[str] = []
     hourly: list[str] = []
     for spec in specs:
-        if use_hourly and spec.om_hourly:
-            if spec.om_hourly not in hourly:
-                hourly.append(spec.om_hourly)
-            continue
-        if spec.om_daily and spec.om_daily not in daily:
-            daily.append(spec.om_daily)
+        if spec.om_daily:
+            if spec.om_daily not in daily:
+                daily.append(spec.om_daily)
         elif spec.om_hourly and spec.om_hourly not in hourly:
             hourly.append(spec.om_hourly)
     if not daily and not hourly:
         raise WeatherInputError("当前变量无法映射到 Open-Meteo 时序", "invalid_input")
+    model = (provider or "").strip().lower().replace("-", "_").replace(" ", "_")
     return SeriesRequest(
         latitude=location.center.lat,
         longitude=location.center.lon,
@@ -1050,6 +1125,7 @@ def _series_request(
         end=window.end,
         daily=tuple(daily),
         hourly=tuple(hourly),
+        model=model if model in ("era5", "era5_land") else None,
     )
 
 def _normalize_series(
@@ -1061,13 +1137,15 @@ def _normalize_series(
     hourly = payload.get("hourly") if isinstance(payload.get("hourly"), dict) else {}
     daily_units = payload.get("daily_units") if isinstance(payload.get("daily_units"), dict) else {}
     hourly_units = payload.get("hourly_units") if isinstance(payload.get("hourly_units"), dict) else {}
-    times: list[str] = []
     values: dict[str, list[Any]] = {}
     units: dict[str, str] = {}
     variables: list[dict[str, str]] = []
     span = (window.end - window.start).days + 1
     hourly_times = _as_str_list(hourly.get("time"))
-    need_daily_from_hourly = bool(hourly_times) and span > _HOURLY_SPAN_DAYS
+    # Use a daily grid for daily measures, even when an hourly-only variable is added.
+    # Hourly-only short queries continue to expose the original observations.
+    daily_grid = span > _HOURLY_SPAN_DAYS or any(spec.om_daily for spec in specs)
+    times = _as_str_list(daily.get("time")) if daily_grid else hourly_times
     for spec in specs:
         if spec.om_daily and spec.om_daily in daily:
             series_times = _as_str_list(daily.get("time"))
@@ -1082,7 +1160,7 @@ def _normalize_series(
         if spec.om_hourly and spec.om_hourly in hourly:
             series_vals = list(hourly.get(spec.om_hourly) or [])
             unit = _optional_str(hourly_units.get(spec.om_hourly)) or spec.unit
-            if need_daily_from_hourly:
+            if daily_grid:
                 agg_times, agg_vals = _aggregate_hourly(hourly_times, series_vals, spec.aggregation)
                 if not times:
                     times = agg_times
@@ -1092,7 +1170,10 @@ def _normalize_series(
                     times = hourly_times
                 values[spec.name] = _align_values(times, hourly_times, series_vals)
             units[spec.name] = unit
-            variables.append({"name": spec.name, "unit": unit, "kind": spec.kind})
+            variable = {"name": spec.name, "unit": unit, "kind": spec.kind}
+            if daily_grid:
+                variable["aggregation"] = spec.aggregation
+            variables.append(variable)
     truncated = False
     if len(times) > _MAX_SERIES_POINTS:
         times = times[:_MAX_SERIES_POINTS]
@@ -1100,14 +1181,17 @@ def _normalize_series(
         truncated = True
     block: dict[str, Any] = {
         "provider": _PROVIDER_OPENMETEO,
-        "data_source": _DATA_ERA5,
+        "data_source": _ARCHIVE_SOURCE,
         "data_type": _DATA_TYPE_REANALYSIS,
         "evidence_kind": _EVIDENCE_SERIES,
+        "time_step": "day" if daily_grid else "hour",
         "variables": variables,
         "times": times,
         "values": values,
         "units": units,
     }
+    if payload.get("model_selection"):
+        block["model_selection"] = payload["model_selection"]
     if truncated:
         block["truncated"] = True
     return block
@@ -1165,6 +1249,8 @@ def _aggregate_hourly(
             continue
         if aggregation == "sum":
             aggregated.append(sum(numbers))
+        elif aggregation == "max":
+            aggregated.append(max(numbers))
         elif aggregation == "mode":
             aggregated.append(statistics.multimode(numbers)[0])
         else:
@@ -1368,7 +1454,10 @@ def _parse_condition(raw: Any, series: dict[str, Any] | None) -> ParsedCondition
     if isinstance(raw, dict):
         variable = _optional_str(raw.get("variable") or raw.get("field") or raw.get("name"))
         op = _optional_str(raw.get("op") or raw.get("operator"))
-        value = _as_float(raw.get("value") or raw.get("threshold"))
+        threshold = raw.get("value")
+        if threshold is None or threshold == "":
+            threshold = raw.get("threshold")
+        value = _as_float(threshold)
         if variable is None or op is None or value is None:
             raise WeatherInputError("condition 对象需要 variable、op 与 value", "invalid_input")
         resolved = _resolve_condition_variable(variable, series)
@@ -1419,17 +1508,11 @@ def _resolve_condition_variable(raw: str, series: dict[str, Any] | None) -> str:
         return canonical
     if raw in available:
         return raw
-    if canonical == "snowfall_sum":
-        for candidate in ("snowfall_sum", "snowfall", "snow_depth"):
-            if candidate in available:
-                return candidate
-    if canonical == "precipitation_sum":
-        for candidate in ("precipitation_sum", "precipitation", "rain"):
-            if candidate in available:
-                return candidate
-    if available:
-        raise WeatherInputError(f"条件变量不在已有结果中: {raw}", "invalid_input")
-    return canonical
+    if canonical in ("rain_sum", "snowfall_sum", "precipitation_sum"):
+        hourly = _VARIABLES[canonical].om_hourly
+        if hourly in available:
+            return hourly
+    raise WeatherInputError(f"条件变量不在已有结果中: {raw}，请先查询 {canonical}", "invalid_input")
 
 def _series_value_keys(series: dict[str, Any] | None) -> set[str]:
     if not isinstance(series, dict):
@@ -1474,6 +1557,10 @@ def _filter_series(
             column[index] if index < len(column) else None for index in kept_indices
         ]
     filtered = dict(series)
+    if (filtered.get("provider") == _PROVIDER_OPENMETEO and
+            filtered.get("data_source") == "ERA5" and "model_selection" not in filtered):
+        # Older receipts labelled every archive response ERA5 without recording the model.
+        filtered["data_source"] = _ARCHIVE_SOURCE
     filtered["times"] = [times[index] for index in kept_indices]
     filtered["values"] = filtered_values
     return filtered, matched_dates

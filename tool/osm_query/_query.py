@@ -19,7 +19,10 @@ from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._call_control import CallControl, OSM_CALL_BUDGET_SECONDS, OSM_TIMEOUT_MESSAGE, current_call
 from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
+from tool.osm_query._overpass import OverpassProviderError, parse_overpass_counts
 from tool.osm_query._regional import DRESEL_ENDPOINTS, circle_bounds, dresel_endpoint_for_bbox
+from tool.osm_query._way_geometry import way_geometry
+from tool.runtime.result_store import resolve_result
 
 _PROVIDER_OVERPASS = "overpass"
 _CRS_WGS84 = "wgs84"
@@ -268,6 +271,7 @@ class OsmQueryRequest:
     ql: str
     timeout_sec: float
     operation: str
+    tile_bbox: BBox | None = None
 
 @runtime_checkable
 class OsmQueryProvider(Protocol):
@@ -293,10 +297,12 @@ class OverpassProvider:
         sleep: Callable[[float], None] | None = None,
         total_timeout_sec: float = OSM_CALL_BUDGET_SECONDS,
         call_control: CallControl | None = None,
+        route_tiles: bool = False,
     ) -> None:
         if not endpoints:
             raise EngineUnavailableError("没有可用的 Overpass 端点", "invalid_provider")
         self._endpoints = endpoints
+        self._route_tiles = route_tiles
         self._user_agent = user_agent
         self._timeout_sec = timeout_sec
         self._retry_attempts = max(1, retry_attempts)
@@ -363,8 +369,11 @@ class OverpassProvider:
         }
         failures: list[str] = []
         last_code = "provider_error"
-        endpoint_count = len(self._endpoints)
-        for index, endpoint in enumerate(self._endpoints):
+        endpoints = self._endpoints
+        if self._route_tiles and request.tile_bbox is not None:
+            endpoints = _overpass_endpoints(QueryScope(kind=_KIND_BBOX, bbox=request.tile_bbox))
+        endpoint_count = len(endpoints)
+        for index, endpoint in enumerate(endpoints):
             remaining = self._remaining(deadline)
             attempt_timeout = min(http_timeout, remaining)
             attempt_deadline = deadline
@@ -396,7 +405,8 @@ class OverpassProvider:
                 if isinstance(remark, str) and "error" in remark.lower():
                     code = "engine_unavailable" if raw.get("elements") else "provider_error"
                     raise EngineUnavailableError(f"Overpass 失败: {remark[:160]}", code)
-                if regional and raw.get("elements") == []:
+                elements = _require_elements(raw)
+                if regional and not elements:
                     raise EngineUnavailableError("Overpass 区域实例返回空结果", "provider_error")
             except EngineUnavailableError as exc:
                 control.finish_transport_attempt(exc.error_code, exc.http_status)
@@ -475,7 +485,10 @@ def execute_count(
         group_by = _parse_group_by(inputs.get("group_by"))
         if source is not None:
             return _ok_local_count(source, group_by=group_by)
-        parsed = _parse_count_inputs(inputs, ctx)
+        _ensure_spatial_or_raise(inputs, ctx, for_count=True)
+        parsed = _compile_structured_ql(
+            inputs, ctx, as_count=True, timeout_sec=_env_timeout_int(), group_by=group_by,
+        )
         provider = _resolve_provider(ctx, scope=parsed["scope"])
         parsed = _bind_named_area(parsed, provider, ctx)
         payload = provider.query(
@@ -526,17 +539,13 @@ def _parse_query_inputs(
     _ensure_spatial_or_raise(inputs, ctx, for_count=False, original=original)
     return _compile_structured_ql(inputs, ctx, as_count=False, timeout_sec=timeout_sec)
 
-def _parse_count_inputs(inputs: dict[str, Any], ctx: RuntimeContext | None) -> dict[str, Any]:
-    timeout_sec = _env_timeout_int()
-    _ensure_spatial_or_raise(inputs, ctx, for_count=True)
-    return _compile_structured_ql(inputs, ctx, as_count=True, timeout_sec=timeout_sec)
-
 def _compile_structured_ql(
     inputs: dict[str, Any],
     ctx: RuntimeContext | None,
     *,
     as_count: bool,
     timeout_sec: int,
+    group_by: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     spatial_relation = _parse_spatial_relation(inputs.get("spatial_relation"))
     radius_m = _parse_radius_m(inputs.get("radius_m"))
@@ -552,14 +561,19 @@ def _compile_structured_ql(
     element_types = _parse_element_types(inputs.get("element_types"))
     limit = None if as_count else _parse_limit(inputs.get("limit"))
     return_geometry = False if as_count else _parse_return_geometry(inputs.get("return_geometry"))
+    if group_by:
+        # One extra element distinguishes a complete group distribution from a truncated one.
+        output = f"out tags {_LIMIT_MAX + 1};"
+    elif as_count:
+        output = "out count;"
+    else:
+        output = f"out {'geom' if return_geometry else 'tags'} {limit};"
     ql = _build_structured_ql(
         scope=scope,
         tag_sets=tag_sets,
         element_types=element_types,
         timeout_sec=timeout_sec,
-        limit=limit or _DEFAULT_LIMIT,
-        return_geometry=return_geometry,
-        as_count=as_count,
+        output=output,
     )
     return {
         "ql": ql,
@@ -572,7 +586,7 @@ def _compile_structured_ql(
         "element_types": element_types,
         "spatial_relation": spatial_relation,
         "unused": {},
-        "as_count": as_count,
+        "output": output,
     }
 
 def _build_structured_ql(
@@ -581,9 +595,7 @@ def _build_structured_ql(
     tag_sets: list[dict[str, str]],
     element_types: tuple[str, ...],
     timeout_sec: int,
-    limit: int,
-    return_geometry: bool,
-    as_count: bool,
+    output: str,
 ) -> str:
     prefix, spatial = _scope_prefix_and_filter(scope)
     selector = _element_selector(element_types)
@@ -593,17 +605,11 @@ def _build_structured_ql(
     else:
         inner = "\n  ".join(f"{item};" for item in statements)
         body = f"(\n  {inner}\n);"
-    if as_count:
-        out_line = "out count;"
-    elif return_geometry:
-        out_line = f"out geom {limit};"
-    else:
-        out_line = f"out tags {limit};"
     parts = [f"[out:json][timeout:{timeout_sec}];"]
     if prefix:
         parts.append(prefix.rstrip())
     parts.append(body)
-    parts.append(out_line)
+    parts.append(output)
     return "\n".join(parts)
 
 def _scope_prefix_and_filter(scope: QueryScope) -> tuple[str, str]:
@@ -748,9 +754,7 @@ def _bind_named_area(
         tag_sets=_tag_sets(parsed.get("tags") or {}, parsed.get("feature_types") or ()),
         element_types=parsed.get("element_types") or (),
         timeout_sec=int(parsed["timeout_sec"]),
-        limit=parsed.get("limit") or _DEFAULT_LIMIT,
-        return_geometry=False if parsed.get("as_count") else bool(parsed.get("return_geometry")),
-        as_count=bool(parsed.get("as_count")),
+        output=parsed["output"],
     )
     return updated
 
@@ -796,12 +800,9 @@ def _admin_lookup_ql(query: str, timeout_sec: int) -> str:
 
 
 def _admin_areas_from_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    raw = payload.get("elements")
-    if not isinstance(raw, list):
-        return []
     found: list[dict[str, Any]] = []
     seen: set[int] = set()
-    for item in raw:
+    for item in _require_elements(payload):
         if not isinstance(item, dict):
             continue
         tags = item.get("tags") if isinstance(item.get("tags"), dict) else {}
@@ -1096,9 +1097,21 @@ def _ok_remote_count(
     parsed: dict[str, Any],
     group_by: tuple[str, ...],
 ) -> Observation:
-    extra: dict[str, Any] = {"count": _count_from_payload(payload)}
     if group_by:
-        extra["groups"] = []
+        elements = payload.get("elements")
+        remark = payload.get("remark")
+        if not isinstance(elements, list) or (isinstance(remark, str) and remark.strip()):
+            raise EngineUnavailableError("Overpass 未返回完整的分组要素", "provider_error")
+        if len(elements) > _LIMIT_MAX:
+            raise OsmQueryInputError(f"分组统计超过 {_LIMIT_MAX} 个要素，请缩小查询范围", "needs_acquisition")
+        if any(not isinstance(el, dict) or el.get("type") not in _ELEMENT_TYPES for el in elements):
+            raise EngineUnavailableError("Overpass 未返回用于分组的 OSM 要素", "provider_error")
+        extra = {"count": len(elements), "groups": _group_elements(elements, group_by)}
+    else:
+        try:
+            extra = {"count": parse_overpass_counts(payload)["total"]}
+        except OverpassProviderError as exc:
+            raise EngineUnavailableError(str(exc), exc.error_code) from exc
     result = _result_envelope(
         operation=_OP_COUNT,
         provider_name=provider_name,
@@ -1191,17 +1204,21 @@ def _assumptions(*, provider_name: str) -> list[str]:
         items.insert(2, f"当前后端为 {provider_name}，坐标为 WGS84，未做坐标系转换")
     return items
 
+def _require_elements(payload: Any) -> list[Any]:
+    elements = payload.get("elements") if isinstance(payload, dict) else None
+    if not isinstance(elements, list):
+        raise EngineUnavailableError("Overpass 回执缺少有效的 elements 数组", "provider_error")
+    return elements
+
+
 def _normalize_elements(
     payload: dict[str, Any],
     *,
     return_geometry: bool,
     limit: int | None,
 ) -> list[dict[str, Any]]:
-    raw_elements = payload.get("elements")
-    if not isinstance(raw_elements, list):
-        return []
     elements: list[dict[str, Any]] = []
-    for item in raw_elements:
+    for item in _require_elements(payload):
         if not isinstance(item, dict):
             continue
         if str(item.get("type") or "").lower() == "count":
@@ -1247,7 +1264,7 @@ def _element_geometry(item: dict[str, Any], osm_type: str) -> dict[str, Any] | N
         points = _geometry_points(item.get("geometry"))
         if points is None:
             return None
-        return {"type": "LineString", "coordinates": points}
+        return way_geometry(points, item.get("tags"), item.get("nodes"))
     return None
 
 def _geometry_points(raw: Any) -> list[list[float]] | None:
@@ -1270,28 +1287,6 @@ def _geometry_points(raw: Any) -> list[list[float]] | None:
         return None
     return points
 
-def _count_from_payload(payload: dict[str, Any]) -> int:
-    raw_elements = payload.get("elements")
-    if not isinstance(raw_elements, list):
-        return 0
-    for item in raw_elements:
-        if not isinstance(item, dict):
-            continue
-        if str(item.get("type") or "").lower() != "count":
-            continue
-        tags = item.get("tags")
-        if isinstance(tags, dict):
-            total = _as_int(tags.get("total"))
-            if total is not None:
-                return total
-    return len(
-        [
-            item
-            for item in raw_elements
-            if isinstance(item, dict) and str(item.get("type") or "").lower() != "count"
-        ]
-    )
-
 def _data_timestamp(payload: dict[str, Any]) -> str | None:
     osm3s = payload.get("osm3s")
     if isinstance(osm3s, dict):
@@ -1308,18 +1303,21 @@ def _data_timestamp(payload: dict[str, Any]) -> str | None:
 def _resolve_source_result(raw: Any, ctx: RuntimeContext | None) -> dict[str, Any] | None:
     if raw is None or raw == "":
         return None
-    if raw == "$previous_tool_result":
-        previous = ctx.previous_tool_result if ctx is not None else None
-        if not isinstance(previous, dict):
-            raise OsmQueryInputError("无法解析 $previous_tool_result", "missing_input")
-        return _unwrap_source(previous)
+    if isinstance(raw, dict) and set(raw) == {"result_id"}:
+        raw = raw["result_id"]
     if isinstance(raw, (dict, list)):
         return _unwrap_source(raw)
     if isinstance(raw, str):
-        previous = ctx.previous_tool_result if ctx is not None else None
-        if isinstance(previous, dict):
-            return _unwrap_source(previous)
-        raise OsmQueryInputError("无法解析 source_result，请传入上一轮 osm_query 结果", "missing_input")
+        ref = raw.strip()
+        source = resolve_result(ref, ctx)
+        if source is None and ctx is not None:
+            # Standalone callers can use the OSM processor's in-session registry without a store.
+            registry = ctx.extras.get("osm_results")
+            if isinstance(registry, dict):
+                source = registry.get(ref)
+        if source is None:
+            raise OsmQueryInputError(f"source_result 引用的结果不存在: {ref}", "missing_input")
+        return _unwrap_source(source)
     raise OsmQueryInputError("source_result 必须是结果对象或引用", "invalid_input")
 
 def _unwrap_source(raw: Any) -> dict[str, Any]:
@@ -1580,6 +1578,8 @@ def _center_from_mapping(raw: dict[str, Any]) -> GeoPoint | None:
         lat = _as_float(nested.get("lat", nested.get("latitude")))
         lon = _as_float(nested.get("lon", nested.get("lng", nested.get("longitude"))))
     if lat is None or lon is None:
+        if isinstance(nested, (list, tuple)) and len(nested) == 2:
+            return _parse_coordinate_pair(*nested)
         return None
     return _validated_point(lat, lon)
 
@@ -1587,20 +1587,16 @@ def _parse_coordinate_text(raw: str) -> GeoPoint | None:
     parts = [part for part in _COORD_SPLIT_RE.split(raw.strip()) if part]
     if len(parts) != 2:
         return None
-    return _parse_coordinate_pair(parts[0], parts[1])
+    # Coordinate text historically uses longitude first; center arrays declare [lat, lon].
+    return _parse_coordinate_pair(parts[1], parts[0])
 
-def _parse_coordinate_pair(first_raw: Any, second_raw: Any) -> GeoPoint | None:
-    first = _as_float(first_raw)
-    second = _as_float(second_raw)
-    if first is None or second is None:
+def _parse_coordinate_pair(lat_raw: Any, lon_raw: Any) -> GeoPoint | None:
+    lat = _as_float(lat_raw)
+    lon = _as_float(lon_raw)
+    if lat is None or lon is None:
         return None
-    if abs(first) > 90.0 and abs(second) <= 90.0:
-        lon, lat = first, second
-    elif abs(second) > 90.0 and abs(first) <= 90.0:
-        lat, lon = first, second
-    else:
-        lon, lat = first, second
-    return _validated_point(lat, lon)
+    # A value outside the latitude range makes the legacy reversed order unambiguous.
+    return _validated_point(lat, lon) or _validated_point(lon, lat)
 
 def _validated_point(lat: float, lon: float) -> GeoPoint | None:
     if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
@@ -1667,6 +1663,7 @@ def _resolve_provider(ctx: RuntimeContext | None, *, scope: QueryScope | None = 
         raise EngineUnavailableError("ALLOW_REAL_TOOL_API=false，禁止调用真实 OSM 查询 API")
     return OverpassProvider(
         endpoints=_overpass_endpoints(scope),
+        route_tiles=True,
         user_agent=_env_value("OSM_QUERY_OVERPASS_USER_AGENT", _DEFAULT_UA),
         timeout_sec=_env_timeout("OSM_QUERY_TIMEOUT_SEC"),
         call_control=current_call.get() or CallControl(

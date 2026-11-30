@@ -59,6 +59,7 @@ def test_video_retry_receipt(presentation, succeeds, tmp_path):
     text = response.content[0].text
     payload = json.loads(text)
     assert payload["ok"] is succeeds
+    assert response.is_error is (not succeeds)
     diag = payload["diagnostics"]
     assert diag["retry_count"] == 1
     attempt, = diag["attempts"]

@@ -41,6 +41,17 @@ def test_observation_diagnostics_allow_only_bounded_transport_facts() -> None:
     assert "diagnostics" not in observation_payload(Observation(ok=True))
 
 
+def test_place_resolution_exposes_only_bounded_candidate_labels() -> None:
+    row = {"provider": "opencage", "name": "Roxy Square", "formatted_address": "Al-Zaitoun, Cairo",
+           "match_level": "road", "location": {"lat": 30, "lon": 31}, "raw": "internal"}
+    obs = Observation(ok=False, error_code="insufficient_match",
+                      diagnostics={"stage": "place_resolution", "place_candidates": [row] * 4})
+    labels = observation_payload(obs)["diagnostics"]["place_candidates"]
+    assert labels == [{k: row[k] for k in ("provider", "name", "formatted_address", "match_level")}] * 3
+    obs.diagnostics["stage"] = "panorama_lookup"
+    assert "place_candidates" not in observation_payload(obs)["diagnostics"]
+
+
 def _png(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (8, 8), color=(20, 40, 60)).save(path)

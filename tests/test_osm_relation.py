@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+from pyproj import Geod
+
 from tool import execute
 from tool.contract import RuntimeContext
 from tool.osm_query._query import EngineUnavailableError, OsmQueryRequest
@@ -71,6 +74,73 @@ def test_near_uses_around_and_returns_geometry() -> None:
     assert observation.result["count"] == 1
     assert observation.result["partial"] is False
     assert observation.result["elements"][0]["geometry"]["type"] == "Point"
+
+
+@pytest.mark.parametrize("midpoint", [False, True])
+def test_near_finds_the_same_crossing_between_vertices(midpoint: bool) -> None:
+    road = [(0, -.001), (0, .01)]
+    if midpoint:
+        road.insert(1, (0, 0))
+    provider = _Provider({"elements": [
+        _way(1, {"highway": "primary"}, road),
+        _way(2, {"waterway": "river"}, [(-.001, 0), (.001, 0)]),
+    ]})
+    result = execute(
+        "osm_query", "near", purpose="Locate the actual crossing inside the radius",
+        inputs={"center": [0, 0], "radius_m": 200, "subject": "road", "reference": "river", "within_m": 1},
+        ctx=_ctx(provider),
+    ).result
+    assert result["count"] == 1
+    assert result["places"][0]["geometry"]["coordinates"] == pytest.approx([0, 0], abs=1e-9)
+
+
+@pytest.mark.parametrize("radius, expected", [(70, 0), (100, 0), (112, 1)])
+def test_near_excludes_the_corners_of_the_download_box(radius: int, expected: int) -> None:
+    provider = _Provider({"elements": [
+        _way(1, {"highway": "primary"}, [(.00069, .00065), (.00069, .0007)]),
+        _way(2, {"waterway": "river"}, [(.00071, .00065), (.00071, .0007)]),
+    ]})
+    result = execute(
+        "osm_query", "near", purpose="Check the radius of a pair in the corner of the box",
+        inputs={"center": [0, 0], "radius_m": radius, "subject": "road", "reference": "river", "within_m": 10},
+        ctx=_ctx(provider),
+    ).result
+    assert result["count"] == expected
+    for place in result["places"]:
+        lon, lat = place["geometry"]["coordinates"]
+        assert Geod(ellps="WGS84").inv(0, 0, lon, lat)[2] <= radius
+
+
+@pytest.mark.parametrize("crossing_m, expected", [(100, 1), (130, 0)])
+def test_near_requires_a_witness_on_the_in_scope_part_of_a_long_way(crossing_m: int, expected: int) -> None:
+    geod = Geod(ellps="WGS84")
+    lon, _, _ = geod.fwd(0, 0, 90, crossing_m)
+    provider = _Provider({"elements": [
+        _way(1, {"highway": "primary"}, [(0, 0), (0, .002)]),
+        _way(2, {"waterway": "river"}, [(-.0001, lon), (.0001, lon)]),
+    ]})
+    result = execute(
+        "osm_query", "near", purpose="Keep a crossing on the boundary, reject one 30 m beyond it",
+        inputs={"center": [0, 0], "radius_m": 100, "subject": "road", "reference": "river", "within_m": 1},
+        ctx=_ctx(provider),
+    ).result
+    assert result["count"] == expected
+    if expected:
+        assert result["places"][0]["geometry"]["coordinates"] == pytest.approx([lon, 0], abs=1e-8)
+
+
+def test_near_accepts_a_zero_radius_and_collapsed_way_at_the_center() -> None:
+    provider = _Provider({"elements": [
+        _way(1, {"highway": "primary"}, [(0, 0), (0, 0)]),
+        _way(2, {"waterway": "river"}, [(-.0001, 0), (.0001, 0)]),
+    ]})
+    result = execute(
+        "osm_query", "near", purpose="Match the exact center of a zero-radius query",
+        inputs={"center": [0, 0], "radius_m": 0, "subject": "road", "reference": "river", "within_m": 1},
+        ctx=_ctx(provider),
+    ).result
+    assert result["count"] == 1
+    assert result["places"][0]["geometry"]["coordinates"] == pytest.approx([0, 0], abs=1e-9)
 
 
 def test_near_downloads_each_type_when_the_bundle_times_out() -> None:
@@ -216,6 +286,56 @@ def _way(osm_id: int, tags: dict[str, str], points: list[tuple[float, float]]) -
         "tags": tags,
         "geometry": [{"lat": lat, "lon": lon} for lat, lon in points],
     }
+
+
+@pytest.mark.parametrize(("second", "expected"), [
+    ([(0, 0), (0, .001)], [[0, 0]]),
+    ([(0, .001), (0, 0)], [[0, 0]]),
+    ([(0, .0001), (0, .001)], []),
+    ([(0, -.0005), (0, .001)], []),
+])
+def test_collinear_roads_only_report_isolated_intersections(second, expected):
+    west = _way(1, {"name": "West Road"}, [(0, -.001), (0, 0)])
+    east = _way(2, {"name": "East Road"}, second)
+    obs = execute("osm_query", "intersect", purpose="核实共享端点", ctx=_ctx(_Provider({"elements": [west, east]})),
+                  inputs={"bbox": [-.002, -.002, .002, .002], "subject_tags": {"name": "West Road"},
+                          "reference_tags": {"name": "East Road"}})
+    assert obs.ok
+    assert [p["geometry"]["coordinates"] for p in obs.result["candidates"]] == expected
+
+
+@pytest.mark.parametrize(("operation", "criteria"), [
+    ("query", {"tags": {"highway": "*"}}),
+    ("crossings", {"line": "河流", "kinds": ["bridge"]}),
+    ("intersect", {"subject": "铁路", "reference": "道路"}),
+    ("near", {"subject": "桥", "reference": "河流"}),
+])
+def test_missing_overpass_elements_is_distinct_from_an_empty_response(operation, criteria):
+    args = {"bbox": [0, 0, .001, .001], **criteria}
+    for payload in ({}, {"elements": None}, {"elements": {}}):
+        obs = execute("osm_query", operation, purpose="核实上游数据完整性", ctx=_ctx(_Provider(payload)), inputs=args)
+        assert not obs.ok and obs.error_code == "provider_error"
+    empty = execute("osm_query", operation, purpose="核实有效空结果", ctx=_ctx(_Provider({"elements": []})), inputs=args)
+    assert empty.ok and empty.result["count"] == 0
+
+
+def test_intersect_overlapping_classes_clip_hits_before_limiting() -> None:
+    road = _way(1, {"highway": "residential"}, [(0, 0), (0, .01)])
+    outside = _way(2, {"highway": "primary"}, [(.0003, 0), (-.0002, .01)])
+    inside = _way(3, {"highway": "primary"}, [(.0002, .0005), (-.0002, .0005)])
+    provider = _Provider({"elements": [road, outside, inside, outside, inside]})
+    for area in ({"bbox": [-.001, -.001, .001, .001]},
+                 {"center": [0, 0], "radius_m": 100},
+                 {"area": {"polygon": [[-.001, -.001], [.001, -.001], [.001, .001], [-.001, .001]]}}):
+        obs = execute("osm_query", "intersect", purpose="道路交点", ctx=_ctx(provider),
+                      inputs={**area, "subject_tags": {"highway": "*"}, "reference_tags": {"highway": "primary"},
+                              "cluster_m": 1, "limit": 1})
+        assert obs.ok and obs.result["count"] == 1
+        assert obs.result["candidates"][0]["geometry"]["coordinates"] == [.0005, 0]
+    same = _Provider({"elements": [inside, inside]})
+    obs = execute("osm_query", "intersect", purpose="排除自身", ctx=_ctx(same), inputs={
+        "bbox": [-.001,-.001,.001,.001], "subject_tags":{"highway":"*"}, "reference_tags":{"highway":"primary"}})
+    assert obs.ok and obs.result["count"] == 0
 
 
 def _passing_pair() -> list[dict[str, Any]]:

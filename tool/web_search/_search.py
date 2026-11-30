@@ -16,6 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._http_retry import read_with_retry
+from tool._http_safety import ascii_hostname
 from tool._network_errors import classify_network_error
 from tool._serpapi_budget import BudgetError, quota_exhausted, run_search
 from tool.contract import Observation, RuntimeContext, declared_inputs
@@ -168,6 +169,10 @@ class DeepSeekSearchEngine:
         self._api_key = api_key
 
     def search(self, request: WebSearchRequest, *, diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            domain_keys = tuple(ascii_hostname(domain).removesuffix(".") for domain in request.domains)
+        except UnicodeError as exc:
+            raise SearchInputError("站点域名无效", "invalid_query") from exc
         terms = [request.query]
         if request.language:
             terms.append(f"lang:{request.language}")
@@ -202,11 +207,13 @@ class DeepSeekSearchEngine:
             url = _clean_url(item.get("url"))
             if not url:
                 continue
-            host = urllib.parse.urlsplit(url).hostname or ""
-            if request.domains and not any(
-                host == domain or host.endswith("." + domain) for domain in request.domains
-            ):
-                continue
+            if domain_keys:
+                try:
+                    host = ascii_hostname(urllib.parse.urlsplit(url).hostname or "").removesuffix(".")
+                except UnicodeError:
+                    continue
+                if not any(host == domain or host.endswith("." + domain) for domain in domain_keys):
+                    continue
             rows.append({"url": url, "title": item.get("title"), "description": item.get("snippet")})
         return {"web": {"results": rows}}
 

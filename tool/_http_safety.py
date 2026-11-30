@@ -14,6 +14,8 @@ import urllib.parse
 import urllib.request
 from contextlib import contextmanager
 
+import idna
+
 from tool._http_retry import read_with_retry
 from tool._network_errors import classify_network_error
 
@@ -180,6 +182,13 @@ class InvalidHttpUrlError(UnsafeHttpUrlError):
     error_code = "invalid_url"
 
 
+def ascii_hostname(host: str) -> str:
+    """Use the same DNS spelling for scoped search and subsequent HTTP requests."""
+    if host.isascii():
+        return host.encode("idna").decode("ascii")
+    return idna.encode(host, uts46=True).decode("ascii")
+
+
 def normalize_http_url(value: str) -> str:
     """Encode an HTTP IRI for urllib while preserving existing URI escapes."""
     try:
@@ -196,7 +205,7 @@ def normalize_http_url(value: str) -> str:
         else:
             # urllib percent-escapes non-ASCII bytes in redirect Location headers.
             host = urllib.parse.unquote(host, errors="strict")
-            authority = host.encode("idna").decode("ascii")
+            authority = ascii_hostname(host)
             if not re.fullmatch(r"[a-zA-Z0-9._-]+", authority):
                 raise InvalidHttpUrlError("URL 主机名无效")
         if port is not None:

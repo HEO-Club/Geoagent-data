@@ -43,10 +43,9 @@ def test_place_lookup_reconnects_before_send_and_never_replays_a_lost_response(m
         return result
 
     monkeypatch.setattr(street.urllib.request, "urlopen", urlopen)
-    with pytest.raises(street.EngineUnavailableError) as failure:
-        street._google_place_point("景福宫", "KR")
-    assert failure.value.error_code == "remote_disconnected"
-    assert failure.value.diagnostics["retry_count"] == 1 and not outcomes
+    failure = street._google_place_candidates("景福宫", "KR")
+    assert not failure.ok and failure.error_code == "remote_disconnected"
+    assert failure.diagnostics["retry_count"] == 1 and not outcomes
 
 
 def test_retry_spends_remaining_request_budget(monkeypatch):

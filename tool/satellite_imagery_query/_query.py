@@ -18,17 +18,28 @@ from datetime import date, datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any, Protocol, runtime_checkable
 
+import numpy as np
 import requests
 from PIL import Image
+from shapely import intersects_xy
+from shapely.affinity import translate
+from shapely.errors import ShapelyError
+from shapely.geometry import Polygon, box, mapping, shape
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTimeoutError
 
 from tool._call_control import current_call
+from tool._crs import is_wgs84
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._http_retry import failed_before_send
+from tool._local_geometry import unwrap_longitudes
 from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext, declared_inputs
 from tool.runtime.image_store import put_image
+from tool.runtime.result_store import resolve_result
+
+_Ring = tuple[tuple[float, float], ...]
+_Rings = tuple[_Ring, ...]
 
 _PROVIDER_COPERNICUS = "copernicus"
 _CRS_WGS84 = "wgs84"
@@ -112,15 +123,17 @@ _DATE_RANGE_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2})\s*(?:to|/|[-–—至到])\s*(\d{4}-\d{2}-\d{2})$",
     re.IGNORECASE,
 )
-_YEAR_IN_TEXT_RE = re.compile(r"\b(1\d{3}|20\d{2})\b")
+_YEAR_IN_TEXT_RE = re.compile(r"(?<!\d)(\d{4})(?!\d)")
 _COORD_SPLIT_RE = re.compile(r"[,;，、\s]+")
-_SEASON_SPECS: tuple[tuple[frozenset[str], int, int], ...] = (
-    (frozenset({"wet", "wet season", "monsoon", "wetseason", "湿季", "汛期", "雨季"}), 6, 9),
-    (frozenset({"dry", "dry season", "dryseason", "旱季", "枯水期"}), 12, 3),
-    (frozenset({"summer", "夏季"}), 6, 8),
-    (frozenset({"winter", "冬季"}), 12, 2),
-    (frozenset({"spring", "春季"}), 3, 5),
-    (frozenset({"autumn", "fall", "秋季"}), 9, 11),
+# Aliases, then inclusive month pairs for the northern and southern hemispheres.
+# Wet/dry retain the existing fixed month windows; they are not four-season labels.
+_SEASON_SPECS = (
+    (("wet", "wet season", "monsoon", "wetseason", "湿季", "汛期", "雨季"), (6, 9), (6, 9)),
+    (("dry", "dry season", "dryseason", "旱季", "枯水期"), (12, 3), (12, 3)),
+    (("summer", "夏季"), (6, 8), (12, 2)),
+    (("winter", "冬季"), (12, 2), (6, 8)),
+    (("spring", "春季"), (3, 5), (9, 11)),
+    (("autumn", "fall", "秋季"), (9, 11), (3, 5)),
 )
 _FORBIDDEN_KEYS = frozenset(
     {
@@ -138,9 +151,11 @@ _FORBIDDEN_KEYS = frozenset(
 )
 _SENTINEL_EVALSCRIPT = """//VERSION=3
 function setup() {
-  return { input: ["B04", "B03", "B02", "SCL", "dataMask"], output: { bands: 4 } };
+  return { mosaicking: "TILE", input: ["B04", "B03", "B02", "SCL", "dataMask"], output: { bands: 4 } };
 }
-function evaluatePixel(sample) {
+function evaluatePixel(samples) {
+  if (!samples.length) return [0, 0, 0, 0];
+  var sample = samples[0];
   // Vegetation, bare soil, water, snow/ice. Drop both terrain and cloud shadows.
   var valid = sample.dataMask && [4, 5, 6, 11].indexOf(sample.SCL) >= 0;
   return [2.5 * sample.B04, 2.5 * sample.B03, 2.5 * sample.B02, valid ? 1 : 0];
@@ -149,9 +164,11 @@ function evaluatePixel(sample) {
 def _landsat_evalscript(red: str, green: str, blue: str) -> str:
     return """//VERSION=3
 function setup() {
-  return { input: ["%(red)s", "%(green)s", "%(blue)s", "BQA", "dataMask"], output: { bands: 4 } };
+  return { mosaicking: "TILE", input: ["%(red)s", "%(green)s", "%(blue)s", "BQA", "dataMask"], output: { bands: 4 } };
 }
-function evaluatePixel(sample) {
+function evaluatePixel(samples) {
+  if (!samples.length) return [0, 0, 0, 0];
+  var sample = samples[0];
   // Collection 2 QA_PIXEL bits 0–4: fill, dilated cloud, cirrus, cloud, shadow.
   var valid = sample.dataMask && (sample.BQA & 31) === 0;
   return [2.5 * sample.%(red)s, 2.5 * sample.%(green)s, 2.5 * sample.%(blue)s, valid ? 1 : 0];
@@ -161,6 +178,22 @@ function evaluatePixel(sample) {
 
 _LANDSAT_EVALSCRIPT = _landsat_evalscript("B04", "B03", "B02")
 _LANDSAT_TM_EVALSCRIPT = _landsat_evalscript("B03", "B02", "B01")
+
+# Product identifiers are collection-specific in Sentinel Hub's TILE metadata.
+_SCENE_FILTER = """
+function preProcessScenes(collections) {
+  var expected = %s;
+  collections.scenes.tiles = collections.scenes.tiles.filter(function(tile) {
+    var ids = [tile.productId, tile.tileOriginalId, tile.sentinel2ProductId,
+               tile.landsatOliTirsProductId, tile.landsatTmProductId, tile.landsatEtmProductId];
+    if (typeof tile.dataPath === "string") ids = ids.concat(tile.dataPath.split("/"));
+    return ids.some(function(id) {
+      return typeof id === "string" && id.replace(/\\.SAFE$/, "") === expected;
+    });
+  });
+  return collections;
+}
+"""
 _ASSUMPTIONS = [
     "resolution_m 只筛选原生空间分辨率，不会把 10 m 哨兵影像写成旗杆或小电塔级细节",
     "Sentinel-2 L2A 约 2015 年起、原生约 10 m；更早时相尝试 Landsat（约 30 m）",
@@ -202,6 +235,25 @@ class BBox:
     east: float
     north: float
 
+    @property
+    def center(self) -> GeoPoint:
+        east = self.east + 360.0 if self.east < self.west else self.east
+        midpoint = (self.west + east) / 2.0
+        return GeoPoint((self.south + self.north) / 2.0, midpoint - 360.0 if midpoint > 180.0 else midpoint)
+
+    def catalog_parts(self) -> tuple[BBox, ...]:
+        if self.west <= self.east:
+            return (self,)
+        parts = (replace(self, east=180.0), replace(self, west=-180.0))
+        return tuple(part for part in parts if part.east > part.west)
+
+    def contains(self, point: GeoPoint) -> bool:
+        if self.west > self.east:
+            within_longitude = point.lon >= self.west or point.lon <= self.east
+        else:
+            within_longitude = self.west <= point.lon <= self.east
+        return within_longitude and self.south <= point.lat <= self.north
+
 @dataclass(frozen=True)
 class ParsedArea:
     """解析后的查询范围。"""
@@ -210,7 +262,7 @@ class ParsedArea:
     center: GeoPoint | None = None
     radius_m: int | None = None
     bbox: BBox | None = None
-    polygon: tuple[tuple[float, float], ...] | None = None
+    polygon: _Rings | None = None
     unsupported: Any = None
     applied: Any = None
 
@@ -240,6 +292,9 @@ class SceneSearchRequest:
     datetime: str | None = None
     cloud_cover_max: float | None = None
     limit: int = _DEFAULT_SCENE_LIMIT
+    temporal_order: str | None = None
+    resolution_m: float | None = None
+    intersects: dict[str, Any] | None = None
 
 @dataclass(frozen=True)
 class SceneRecord:
@@ -252,6 +307,8 @@ class SceneRecord:
     resolution_m: float
     cloud_cover: float | None = None
     bbox: BBox | None = None
+    acquisition_time: datetime | None = None
+    geometry: dict[str, Any] | None = None
 
 @dataclass
 class SatelliteSession:
@@ -268,6 +325,11 @@ class SatelliteSession:
     collection: str | None = None
     image_id: str | None = None
     layer: str = _LAYER_SATELLITE
+    polygon: _Rings | None = None
+
+    def area(self) -> ParsedArea:
+        applied = _polygon_applied(self.polygon) if self.polygon else _bbox_applied(self.bbox)
+        return ParsedArea(bbox=self.bbox, polygon=self.polygon, applied=applied)
 
 @dataclass(frozen=True)
 class PreviewRequest:
@@ -341,6 +403,9 @@ class CopernicusProvider:
                 ],
                 "limit": request.limit,
             }
+            if request.intersects is not None:
+                del body["bbox"]
+                body["intersects"] = request.intersects
             if request.datetime:
                 body["datetime"] = request.datetime
             else:
@@ -349,16 +414,24 @@ class CopernicusProvider:
             if request.cloud_cover_max is not None:
                 body["filter-lang"] = "cql2-json"
                 body["filter"] = {
-                    "op": "<",
+                    "op": "<=",
                     "args": [{"property": "eo:cloud_cover"}, request.cloud_cover_max],
                 }
             try:
-                payload = self._post_json(
-                    self._catalog_endpoint,
-                    body,
-                    error_prefix="Copernicus Catalog",
-                )
+                for interval in _catalog_intervals(request, collection, body["datetime"]):
+                    body["datetime"] = interval
+                    rows = self._catalog_pages(body, paginate=request.temporal_order is not None)
+                    if request.temporal_order is None or any(
+                        (record := _normalize_scene(item)) is not None
+                        and _scene_matches(record, None, request.cloud_cover_max, request.resolution_m)
+                        for item in rows
+                    ):
+                        features.extend(rows)
+                        break
             except EngineUnavailableError as exc:
+                if request.temporal_order:
+                    # A failed collection or page cannot establish the global extreme.
+                    raise
                 # All collections use the same host and authentication.
                 control = current_call.get()
                 if exc.error_code in {"cancelled", "authentication_failed", "permission_denied", "rate_limited"}:
@@ -373,13 +446,38 @@ class CopernicusProvider:
                     raise
                 errors.append(exc)
                 continue
-            found = payload.get("features")
-            if not isinstance(found, list):
-                raise EngineUnavailableError("Copernicus Catalog 缺少 features 列表", "invalid_response")
-            features.extend(item for item in found if isinstance(item, dict))
         if not features and errors:
             raise errors[-1]
         return features
+
+    def _catalog_pages(self, body: dict[str, Any], *, paginate: bool) -> list[dict[str, Any]]:
+        body = dict(body)
+        seen = set()
+        rows = []
+        while True:
+            payload = self._post_json(self._catalog_endpoint, body, error_prefix="Copernicus Catalog")
+            found = payload.get("features")
+            context = payload.get("context", {})
+            if not isinstance(found, list) or not isinstance(context, dict):
+                raise EngineUnavailableError("Copernicus Catalog 分页格式无效", "invalid_response")
+            rows.extend(item for item in found if isinstance(item, dict))
+            if not paginate:
+                return rows
+            token = context.get("next")
+            links = payload.get("links", [])
+            if not isinstance(links, list):
+                raise EngineUnavailableError("Copernicus Catalog 的 links 格式无效", "invalid_response")
+            for link in links:
+                if isinstance(link, dict) and link.get("rel") == "next":
+                    linked_body = link.get("body")
+                    if token is None or (isinstance(linked_body, dict) and linked_body.get("next", token) != token):
+                        raise EngineUnavailableError("Copernicus Catalog 续页链接与游标不一致", "invalid_response")
+            if token is None:
+                return rows
+            if type(token) not in (int, str) or token in seen or token == "":
+                raise EngineUnavailableError("Copernicus Catalog 分页标记无效或重复", "invalid_response")
+            seen.add(token)
+            body["next"] = token
 
     def fetch_preview(self, request: PreviewRequest) -> bytes:
         bbox = request.bbox
@@ -413,7 +511,7 @@ class CopernicusProvider:
                 "height": height,
                 "responses": [{"identifier": "default", "format": {"type": "image/png"}}],
             },
-            "evalscript": evalscript,
+            "evalscript": evalscript + _SCENE_FILTER % json.dumps(request.scene.scene_id.removesuffix(".SAFE")),
         }
         return self._post_bytes(
             self._process_endpoint,
@@ -624,25 +722,40 @@ def _run_query(
     tilt: float | None,
 ) -> Observation:
     layer = _parse_layer(inputs.get("layer"))
-    time_spec = _optional_time_spec(inputs.get("time_range"), required=operation == _OP_CHANGE_TIME)
+    time_spec = _optional_time_spec(
+        inputs.get("time_range"), latitude=location.center.lat, required=operation == _OP_CHANGE_TIME,
+    )
     cloud_max = _parse_cloud_cover_max(inputs.get("cloud_cover_max"))
     resolution_m = _parse_resolution_m(inputs.get("resolution_m"))
     collections = _select_collections(layer=layer, time_spec=time_spec, resolution_m=resolution_m)
+    polygon = _query_polygon(location.area.polygon, location.bbox) if location.area.polygon else None
     provider = _resolve_provider(ctx)
     owned = isinstance(provider, CopernicusProvider) and provider is not _extras(ctx).get(_MCP_PROVIDER_KEY)
     provider_lifetime = closing(provider) if owned else nullcontext()
     with provider_lifetime:
         records: list[SceneRecord] = []
         if collections:
-            raw_scenes = provider.search_scenes(
-                SceneSearchRequest(
-                    bbox=location.bbox,
+            raw_scenes = []
+            for part in location.bbox.catalog_parts():
+                intersects = None
+                if polygon is not None:
+                    # The wrapped query polygon lives in a continuous frame starting at bbox.west.
+                    shift = 360 if part.west < location.bbox.west else 0
+                    clip = polygon.intersection(box(part.west + shift, part.south, part.east + shift, part.north))
+                    if clip.area == 0:
+                        continue
+                    intersects = mapping(translate(clip, xoff=-shift))
+                raw_scenes.extend(provider.search_scenes(SceneSearchRequest(
+                    bbox=part,
                     collections=collections,
                     datetime=_catalog_datetime(time_spec),
                     cloud_cover_max=cloud_max,
                     limit=_scene_limit(),
-                )
-            )
+                    temporal_order=("earliest" if time_spec and time_spec.earliest else
+                                    "latest" if time_spec and time_spec.latest else None),
+                    resolution_m=resolution_m,
+                    intersects=intersects,
+                )))
             if (control := current_call.get()) is not None:
                 control.provider_stage = None
             records = [
@@ -650,7 +763,9 @@ def _run_query(
                 for record in (_normalize_scene(item) for item in raw_scenes)
                 if record is not None and _scene_matches(record, time_spec, cloud_max, resolution_m)
             ]
-        chosen = _select_scene(records, time_spec)
+        overlaps = {(row.collection, row.scene_id): _scene_overlaps(row, polygon) for row in records}
+        records = [row for row in records if overlaps[(row.collection, row.scene_id)] is not False]
+        available_dates = {row.captured_at for row in records if overlaps[(row.collection, row.scene_id)]}
         # Publish a changed scene only after its preview has been decoded and stored.
         session = replace(reuse_session) if reuse_session is not None else _new_session(
             ctx,
@@ -659,13 +774,14 @@ def _run_query(
             layer=layer,
         )
         session.bbox = location.bbox
+        session.polygon = location.area.polygon
         session.layer = layer
         preview = None
-        if chosen is None:
-            _clear_scene(session)
-        else:
-            _apply_scene(session, chosen)
-            preview = provider.fetch_preview(
+        covered_empty_scene = None
+        had_candidates = bool(records)
+        while (chosen := _select_scene(records, time_spec)) is not None:
+            preview = _scene_preview(
+                provider,
                 PreviewRequest(
                     bbox=location.bbox,
                     scene=chosen,
@@ -673,22 +789,37 @@ def _run_query(
                     height=_preview_height(),
                 )
             )
+            has_mask = "A" in preview.getbands() or "transparency" in preview.info
+            if polygon is not None:
+                with preview as image:
+                    preview = _mask_polygon_preview(image, polygon, location.bbox)
+            footprint_confirmed = overlaps[(chosen.collection, chosen.scene_id)]
+            pixels_present = preview.convert("RGBA").getchannel("A").getbbox() is not None
+            if pixels_present and (footprint_confirmed or has_mask):
+                available_dates.add(chosen.captured_at)
+                break
+            if footprint_confirmed and covered_empty_scene is None:
+                covered_empty_scene = chosen
+            preview.close()
+            preview = None
+            records = [row for row in records if (row.collection, row.scene_id) != (chosen.collection, chosen.scene_id)]
+        else:
+            chosen = covered_empty_scene
+            if chosen is None and had_candidates:
+                raise EngineUnavailableError("目录未提供可确认的多边形内覆盖范围，且预览没有可验证的区内像元", "invalid_response")
+        if chosen is not None:
+            _apply_scene(session, chosen)
+        else:
+            _clear_scene(session)
     image_id: str | None = None
     artifacts: dict[str, Any] = {}
-    if chosen is not None:
-        if not preview:
-            raise EngineUnavailableError("影像预览为空", "invalid_response")
-        try:
-            with Image.open(BytesIO(preview)) as encoded:
-                pil = encoded.copy()
-        except OSError as exc:
-            raise EngineUnavailableError("卫星影像预览无法解码", "invalid_response") from exc
+    if preview is not None:
         if (control := current_call.get()) is not None:
             control.provider_stage = None
-        with pil:
+        with preview as pil:
             image_id, path = put_image(pil, source_id=chosen.scene_id, suffix="png", ctx=ctx)
-        session.image_id = image_id
-        artifacts = {"image_ids": [image_id], "images": {image_id: str(path)}}
+            artifacts = {"image_ids": [image_id], "images": {image_id: str(path)}}
+    session.image_id = image_id
     _store_session(ctx, session)
     extra: dict[str, Any] = {
         "layer": layer,
@@ -696,17 +827,21 @@ def _run_query(
     }
     if time_spec is not None:
         extra["time_range"] = time_spec.applied
-        if time_spec.season:
+        if time_spec.season and time_spec.window:
             extra["season"] = time_spec.season
+            extra["season_window"] = {
+                "start": time_spec.window.start.isoformat(), "end": time_spec.window.end.isoformat(),
+            }
     if cloud_max is not None:
         extra["cloud_cover_max"] = cloud_max
+    if chosen and chosen.acquisition_time:
+        extra["acquisition_time_utc"] = chosen.acquisition_time.isoformat().replace("+00:00", "Z")
     if resolution_m is not None:
         extra["resolution_m_filter"] = resolution_m
     if heading is not None:
         extra["heading"] = heading
     if tilt is not None:
         extra["tilt"] = tilt
-    available_dates = sorted({record.captured_at for record in records})
     return _ok(
         operation,
         session,
@@ -715,10 +850,43 @@ def _run_query(
         ctx=ctx,
         image_id=image_id,
         artifacts=artifacts,
-        available_dates=available_dates if operation == _OP_CHANGE_TIME else None,
+        available_dates=sorted(available_dates) if operation == _OP_CHANGE_TIME else None,
         heading=heading,
         tilt=tilt,
     )
+
+def _scene_preview(provider: SatelliteImageryProvider, request: PreviewRequest) -> Image.Image:
+    parts = request.bbox.catalog_parts()
+    if len(parts) == 2:
+        # Process requests use ordered WGS84 bounds. Preserve their relative widths and alpha masks.
+        left, right = parts
+        width = max(request.width, 2)
+        left_span = left.east - left.west
+        total_span = left_span + (right.east - right.west)
+        split = min(width - 1, max(1, round(width * left_span / total_span)))
+        with Image.new("RGBA", (width, request.height)) as joined:
+            for part, offset, pixels in ((left, 0, split), (right, split, width - split)):
+                with _scene_preview(provider, replace(request, bbox=part, width=pixels)) as tile:
+                    rgba = tile.convert("RGBA")
+                    if rgba.size != (pixels, request.height):
+                        rgba = rgba.resize((pixels, request.height), Image.Resampling.NEAREST)
+                    joined.paste(rgba, (offset, 0))
+            return joined.resize((request.width, request.height), Image.Resampling.BOX)
+    if not parts:
+        raise SatelliteInputError("查询框缺少有效的经度范围", "invalid_area")
+    data = provider.fetch_preview(replace(request, bbox=parts[0]))
+    if not data:
+        raise EngineUnavailableError("影像预览为空", "invalid_response")
+    try:
+        with Image.open(BytesIO(data)) as encoded:
+            if isinstance(provider, CopernicusProvider) and "A" not in encoded.getbands() and "transparency" not in encoded.info:
+                raise EngineUnavailableError(
+                    "Copernicus Process 预览缺少有效像元掩膜", "invalid_response",
+                    diagnostics={"provider": provider.name, "stage": "preview", "provider_code": "missing_validity_mask"},
+                )
+            return encoded.copy()
+    except OSError as exc:
+        raise EngineUnavailableError("卫星影像预览无法解码", "invalid_response") from exc
 
 @dataclass(frozen=True)
 class _SearchLocation:
@@ -750,15 +918,12 @@ def _resolve_session_or_location(
             )
         return session, location
     assert session is not None
-    center = GeoPoint(
-        lat=(session.bbox.south + session.bbox.north) / 2.0,
-        lon=(session.bbox.west + session.bbox.east) / 2.0,
-    )
+    center = session.bbox.center
     location = _SearchLocation(
         bbox=session.bbox,
         center=center,
         radius_m=_search_radius(),
-        area=ParsedArea(bbox=session.bbox, applied=_bbox_applied(session.bbox)),
+        area=session.area(),
     )
     return session, location
 
@@ -776,37 +941,51 @@ def _resolve_search_location(
     require_geometry: bool,
     geocode_place_names: bool = True,
 ) -> _SearchLocation:
-    point = _parse_coordinates(inputs.get("coordinates"))
-    area = _parse_area(_resolve_area(inputs.get("area"), ctx))
-    source_bbox = _bbox_from_source_result(inputs.get("source_result"), ctx)
+    coordinates = inputs.get("coordinates")
+    raw_area = inputs.get("area")
+    source = inputs.get("source_result")
+    if all(value in (None, "") for value in (coordinates, raw_area, source)):
+        raw_area = "$active_area"
+        source = "$previous_tool_result"
+    if raw_area == "$active_area":
+        raw_area = ctx.active_area if ctx is not None else None
+    point = _parse_coordinates(coordinates)
+    if coordinates not in (None, "") and point is None:
+        raise SatelliteInputError("coordinates 必须包含有效的经纬度", "invalid_area")
+    area = _parse_area(raw_area)
     center = point or area.center
     bbox = area.bbox
     if bbox is None and area.polygon is not None:
-        bbox = _bbox_from_polygon(area.polygon)
+        bbox = _bbox_from_polygon(area.polygon[0])
+        if point is not None:
+            polygon = _query_polygon(area.polygon, bbox)
+            lon = point.lon + 360 if point.lon < bbox.west else point.lon
+            if not intersects_xy(polygon, lon, point.lat):
+                raise SatelliteInputError("coordinates 位于指定多边形之外", "invalid_area")
         if center is None:
-            center = GeoPoint(
-                lat=(bbox.south + bbox.north) / 2.0,
-                lon=(bbox.west + bbox.east) / 2.0,
-            )
+            center = bbox.center
     radius = area.radius_m if area.radius_m is not None else _search_radius()
     if center is not None and bbox is None:
-        bbox = _bbox_from_center(center, radius)
+        bbox = _bbox_from_center(area.center or center, radius)
+    if point is not None and bbox is not None and not bbox.contains(point):
+        raise SatelliteInputError("coordinates 位于指定 area 的查询范围之外，请核对坐标和区域", "invalid_area")
     geocode_applied: dict[str, Any] | None = None
     if center is None and bbox is None and area.text and geocode_place_names:
         center, geocode_applied = _geocode_place_name(area.text, ctx=ctx)
         bbox = _bbox_from_center(center, radius)
-    if bbox is None and source_bbox is not None:
-        bbox = source_bbox
-        if center is None:
-            center = GeoPoint(
-                lat=(bbox.south + bbox.north) / 2.0,
-                lon=(bbox.west + bbox.east) / 2.0,
-            )
+    if bbox is None and source not in (None, ""):
+        area = _area_from_source_result(source, ctx) or area
+        bbox = area.bbox
+        if area.polygon:
+            bbox = _bbox_from_polygon(area.polygon[0])
+        elif area.center is not None:
+            center = area.center
+            radius = area.radius_m if area.radius_m is not None else radius
+            bbox = _bbox_from_center(center, radius)
+        if bbox is None and inputs.get("source_result") not in (None, ""):
+            raise SatelliteInputError("source_result 缺少可用的卫星影像会话或地理范围", "invalid_area")
     if bbox is not None and center is None:
-        center = GeoPoint(
-            lat=(bbox.south + bbox.north) / 2.0,
-            lon=(bbox.west + bbox.east) / 2.0,
-        )
+        center = bbox.center
     if bbox is None or center is None:
         if require_geometry:
             if area.text and not geocode_place_names:
@@ -916,33 +1095,44 @@ def _point_from_rows(rows: Any) -> GeoPoint | None:
     return None
 
 
-def _resolve_area(raw: Any, ctx: RuntimeContext | None) -> Any:
-    if raw is None or raw == "" or raw == "$active_area":
-        return ctx.active_area if ctx is not None else None
-    return raw
-
-def _bbox_from_source_result(raw: Any, ctx: RuntimeContext | None) -> BBox | None:
-    payload = raw
-    if payload in (None, "", "$previous_tool_result"):
-        payload = ctx.previous_tool_result if ctx is not None else None
-    if payload is None or payload == "":
-        return None
-    session = _session_from_token(payload, ctx)
-    if session is not None:
-        return session.bbox
+def _area_from_source_result(raw: Any, ctx: RuntimeContext | None) -> ParsedArea | None:
+    token = raw["result_id"] if isinstance(raw, dict) and set(raw) == {"result_id"} else raw
+    payload = resolve_result(token, ctx)
+    if payload is None:
+        registry = _extras(ctx).get("spatial_results", {})
+        if isinstance(token, str) and isinstance(registry, dict):
+            payload = registry.get(token)
     if isinstance(payload, dict):
-        nested = payload.get("bbox")
-        if isinstance(nested, dict):
-            bbox = _bbox_from_mapping(nested)
-            if bbox is not None:
-                return bbox
+        if "features" in payload:
+            return _area_from_filtered_feature(payload)
         bbox = _bbox_from_mapping(payload)
         if bbox is not None:
-            return bbox
+            applied = payload.get("applied") or {}
+            polygon = _parse_polygon(applied.get("area")) if isinstance(applied, dict) else None
+            return ParsedArea(bbox=bbox, polygon=polygon, applied=_polygon_applied(polygon) if polygon else _bbox_applied(bbox))
         result = payload.get("result")
         if isinstance(result, dict):
-            return _bbox_from_source_result(result, ctx)
-    return None
+            return _area_from_source_result(result, ctx)
+    session = _session_from_token(payload if payload is not None else raw, ctx)
+    return session.area() if session is not None else None
+
+def _area_from_filtered_feature(payload: dict[str, Any]) -> ParsedArea:
+    features = payload["features"]
+    if not isinstance(features, list) or len(features) != 1 or not isinstance(features[0], dict):
+        raise SatelliteInputError("请从筛选结果中选择一个地块或坐标", "invalid_area")
+    geometry = features[0].get("geometry")
+    if not isinstance(geometry, dict):
+        raise SatelliteInputError("筛选结果缺少地块或坐标几何", "invalid_area")
+    for obj in (payload, payload.get("applied"), features[0], geometry):
+        if isinstance(obj, dict) and not is_wgs84(obj.get("crs", obj.get("datum"))):
+            raise SatelliteInputError("筛选结果必须使用 WGS84 经纬度", "invalid_area")
+    if geometry.get("type") == "Polygon":
+        return _parse_area({"polygon": geometry})
+    if geometry.get("type") == "Point":
+        coords = geometry.get("coordinates")
+        if isinstance(coords, (list, tuple)) and len(coords) >= 2:
+            return _parse_area({"lon": coords[0], "lat": coords[1]})
+    raise SatelliteInputError("请选择单个 Polygon 地块或 Point 坐标", "invalid_area")
 
 def _parse_area(raw: Any) -> ParsedArea:
     if raw is None or raw == "":
@@ -959,7 +1149,7 @@ def _parse_area(raw: Any) -> ParsedArea:
             )
         return ParsedArea(text=text, applied=text)
     if isinstance(raw, (list, tuple)):
-        polygon = _polygon_from_points(raw)
+        polygon = _parse_polygon(raw)
         if polygon is not None:
             return ParsedArea(polygon=polygon, applied=_polygon_applied(polygon))
         if len(raw) == 4:
@@ -977,7 +1167,7 @@ def _parse_area(raw: Any) -> ParsedArea:
     if isinstance(raw, dict):
         polygon_raw = raw.get("polygon")
         if polygon_raw is not None:
-            polygon = _polygon_from_points(polygon_raw)
+            polygon = _parse_polygon(polygon_raw)
             if polygon is not None:
                 return ParsedArea(polygon=polygon, applied=_polygon_applied(polygon))
             return ParsedArea(unsupported=raw)
@@ -1016,10 +1206,7 @@ def _parse_coordinates(raw: Any) -> GeoPoint | None:
         if len(raw) == 4:
             bbox = _bbox_from_values(list(raw))
             if bbox is not None:
-                return GeoPoint(
-                    lat=(bbox.south + bbox.north) / 2.0,
-                    lon=(bbox.west + bbox.east) / 2.0,
-                )
+                return bbox.center
         raise SatelliteInputError("coordinates 必须是两点坐标", "invalid_area")
     raise SatelliteInputError("coordinates 必须是数组或 lon/lat 对象", "invalid_area")
 
@@ -1059,6 +1246,8 @@ def _center_from_mapping(raw: dict[str, Any]) -> GeoPoint | None:
 
 def _bbox_from_mapping(raw: dict[str, Any]) -> BBox | None:
     bbox = raw.get("bbox")
+    if isinstance(bbox, dict):
+        return _bbox_from_mapping(bbox)
     if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
         return _bbox_from_values(list(bbox))
     west = _as_float(raw.get("west", raw.get("min_lon")))
@@ -1085,7 +1274,22 @@ def _validated_bbox(west: float, south: float, east: float, north: float) -> BBo
         return None
     return BBox(west=west, south=south, east=east, north=north)
 
-def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
+def _parse_polygon(raw: Any) -> _Rings | None:
+    if isinstance(raw, dict) and raw.get("type") == "Polygon":
+        coordinates = raw.get("coordinates")
+        if not isinstance(coordinates, (list, tuple)) or not coordinates:
+            return None
+        rings = []
+        for coordinates_ring in coordinates:
+            ring = _parse_ring(coordinates_ring)
+            if ring is None or len(ring) < 3:
+                return None
+            rings.append(ring)
+        return tuple(rings)
+    ring = _parse_ring(raw)
+    return (ring,) if ring is not None else None
+
+def _parse_ring(raw: Any) -> _Ring | None:
     if not isinstance(raw, (list, tuple)) or len(raw) < 2:
         return None
     if len(raw) == 4 and all(_as_float(item) is not None for item in raw):
@@ -1106,20 +1310,83 @@ def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
     return tuple(points)
 
 def _bbox_from_polygon(points: tuple[tuple[float, float], ...]) -> BBox:
-    lons = [point[0] for point in points]
+    # Follow adjacent ring vertices across the seam before computing the extent.
+    prev = west = east = points[0][0]
+    offset = 0.0
+    for current, _ in (*points[1:], points[0]):
+        if current - prev > 180:
+            offset -= 360
+        elif current - prev < -180:
+            offset += 360
+        lon = current + offset
+        west, east = min(west, lon), max(east, lon)
+        prev = current
+    # A global extent can be written with both signed antimeridians as its only meridians.
+    if east - west >= 360 or (east == west and {p[0] for p in points} == {-180.0, 180.0}):
+        west, east = -180.0, 180.0
+    elif west < -180 or east > 180:
+        west = (west + 180) % 360 - 180
+        east = 180 - (180 - east) % 360
     lats = [point[1] for point in points]
-    return BBox(west=min(lons), south=min(lats), east=max(lons), north=max(lats))
+    return BBox(west=west, south=min(lats), east=east, north=max(lats))
+
+def _query_polygon(rings: _Rings, bbox: BBox) -> Polygon:
+    if len(rings[0]) < 3:
+        raise SatelliteInputError("影像查询多边形至少需要三个顶点", "invalid_area")
+    polygon = Polygon(rings[0], rings[1:])
+    if (bbox.west, bbox.east) != (-180.0, 180.0):
+        east = bbox.east + 360 if bbox.east < bbox.west else bbox.east
+        polygon = unwrap_longitudes(polygon, (bbox.west + east) / 2)
+    if not polygon.is_valid or polygon.area == 0:
+        raise SatelliteInputError("影像查询多边形无效", "invalid_area")
+    return polygon
+
+def _scene_overlaps(scene: SceneRecord, polygon: Polygon | None) -> bool | None:
+    """None means the scene extent is inconclusive; look for valid pixels within the polygon."""
+    if polygon is None:
+        return True
+    center = (polygon.bounds[0] + polygon.bounds[2]) / 2
+    if scene.geometry is not None:
+        try:
+            footprint = unwrap_longitudes(shape(scene.geometry), center)
+            if footprint.geom_type not in {"Polygon", "MultiPolygon"} or not footprint.is_valid:
+                raise ValueError("invalid footprint")
+            return footprint.intersection(polygon).area > 0
+        except (ShapelyError, ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            raise EngineUnavailableError("目录返回了无效的场景覆盖几何", "invalid_response") from exc
+    if scene.bbox is None:
+        return None
+    intersects = False
+    covered = True
+    for part in scene.bbox.catalog_parts():
+        offset = 360 * round((center - (part.west + part.east) / 2) / 360)
+        envelope = box(part.west + offset, part.south, part.east + offset, part.north)
+        intersects |= envelope.intersection(polygon).area > 0
+        covered &= polygon.covers(envelope)
+    if not intersects:
+        return False
+    return True if covered else None
+
+def _mask_polygon_preview(image: Image.Image, polygon: Polygon, bbox: BBox) -> Image.Image:
+    """Retain only valid pixels whose geographic centers are in the requested polygon."""
+    east = bbox.east + 360 if bbox.east < bbox.west else bbox.east
+    xs = bbox.west + (np.arange(image.width) + 0.5) * (east - bbox.west) / image.width
+    ys = bbox.north - (np.arange(image.height) + 0.5) * (bbox.north - bbox.south) / image.height
+    inside = intersects_xy(polygon, xs[None, :], ys[:, None])
+    rgba = image.convert("RGBA")
+    rgba.putalpha(Image.fromarray(np.where(inside, np.asarray(rgba.getchannel("A")), 0).astype("uint8")))
+    return rgba
 
 def _bbox_from_center(center: GeoPoint, radius_m: int) -> BBox:
     lat_delta = radius_m / _METERS_PER_DEG_LAT
     cos_lat = math.cos(math.radians(center.lat))
     lon_delta = radius_m / (_METERS_PER_DEG_LAT * max(abs(cos_lat), 1e-6))
-    return BBox(
-        west=max(-180.0, center.lon - lon_delta),
-        south=max(-90.0, center.lat - lat_delta),
-        east=min(180.0, center.lon + lon_delta),
-        north=min(90.0, center.lat + lat_delta),
-    )
+    south = max(-90.0, center.lat - lat_delta)
+    north = min(90.0, center.lat + lat_delta)
+    if south == -90.0 or north == 90.0 or lon_delta >= 180.0:
+        return BBox(-180.0, south, 180.0, north)
+    west, east = center.lon - lon_delta, center.lon + lon_delta
+    return BBox(west + 360.0 if west < -180.0 else west, south, east - 360.0 if east > 180.0 else east, north)
 
 def _bbox_applied(bbox: BBox) -> dict[str, float | str]:
     return {
@@ -1130,17 +1397,18 @@ def _bbox_applied(bbox: BBox) -> dict[str, float | str]:
         "crs": _CRS_WGS84,
     }
 
-def _polygon_applied(points: tuple[tuple[float, float], ...]) -> list[list[float]]:
-    return [[lon, lat] for lon, lat in points]
+def _polygon_applied(rings: _Rings) -> list[list[float]] | dict[str, Any]:
+    coordinates = [[[lon, lat] for lon, lat in ring] for ring in rings]
+    return coordinates[0] if len(rings) == 1 else {"type": "Polygon", "coordinates": coordinates}
 
-def _optional_time_spec(raw: Any, *, required: bool) -> TimeSpec | None:
+def _optional_time_spec(raw: Any, *, latitude: float, required: bool) -> TimeSpec | None:
     if raw is None or raw == "":
         if required:
             raise SatelliteInputError("缺少必填输入 time_range", "missing_input")
         return None
-    return _parse_time_spec(raw)
+    return _parse_time_spec(raw, latitude)
 
-def _parse_time_spec(raw: Any) -> TimeSpec:
+def _parse_time_spec(raw: Any, latitude: float = 0.0) -> TimeSpec:
     if isinstance(raw, str):
         text = raw.strip()
         lowered = text.lower()
@@ -1148,7 +1416,7 @@ def _parse_time_spec(raw: Any) -> TimeSpec:
             return TimeSpec(earliest=True, applied=text)
         if lowered in _LATEST_ALIASES or text in _LATEST_ALIASES:
             return TimeSpec(latest=True, applied=text)
-        seasonal = _parse_seasonal(text)
+        seasonal = _parse_seasonal(text, latitude)
         if seasonal is not None:
             return seasonal
     window, unsupported = _parse_time_window(raw)
@@ -1159,28 +1427,18 @@ def _parse_time_spec(raw: Any) -> TimeSpec:
         "invalid_time_range",
     )
 
-def _parse_seasonal(text: str) -> TimeSpec | None:
+def _parse_seasonal(text: str, latitude: float) -> TimeSpec | None:
     lowered = text.lower()
-    season_name: str | None = None
-    start_month = 0
-    end_month = 0
-    for aliases, first, last in _SEASON_SPECS:
-        if any(alias in lowered or alias in text for alias in aliases):
-            season_name = next(iter(aliases))
-            start_month, end_month = first, last
-            break
-    if season_name is None:
-        return None
-    years = [int(match.group(1)) for match in _YEAR_IN_TEXT_RE.finditer(text)]
-    if not years:
-        raise SatelliteInputError("季节/水期需要同时给出年份", "invalid_time_range")
-    year = years[0]
-    window = _season_window(year, start_month, end_month)
-    return TimeSpec(
-        window=window,
-        applied=text,
-        season=season_name,
-    )
+    for aliases, northern_months, southern_months in _SEASON_SPECS:
+        if not any(re.search(rf"(?<![a-z]){alias}(?![a-z])", lowered) for alias in aliases):
+            continue
+        match = _YEAR_IN_TEXT_RE.search(text)
+        if not match or not _YEAR_MIN <= int(match[1]) <= _YEAR_MAX:
+            raise SatelliteInputError("季节/水期需要同时给出有效年份", "invalid_time_range")
+        months = southern_months if latitude < 0 else northern_months
+        # For a cross-year season the given year names its first month.
+        return TimeSpec(window=_season_window(int(match[1]), *months), applied=text, season=aliases[0])
+    return None
 
 def _season_window(year: int, start_month: int, end_month: int) -> TimeWindow:
     start = date(year, start_month, 1)
@@ -1279,12 +1537,31 @@ def _catalog_datetime(spec: TimeSpec | None) -> str | None:
     return f"{_rfc3339(start)}/{_rfc3339(end)}"
 
 def _scene_process_window(scene: SceneRecord) -> tuple[str, str]:
+    if scene.acquisition_time is not None:
+        # Product ID filters adjacent tiles/reprocessings sharing a sensing time.
+        return (_rfc3339(scene.acquisition_time - timedelta(seconds=1)),
+                _rfc3339(scene.acquisition_time + timedelta(seconds=2)))
     start = datetime.combine(scene.captured_on, datetime.min.time(), tzinfo=timezone.utc)
     end = datetime.combine(scene.captured_on, datetime.max.time().replace(microsecond=0), tzinfo=timezone.utc)
     return _rfc3339(start), _rfc3339(end)
 
 def _rfc3339(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _catalog_intervals(request: SceneSearchRequest, collection: str, interval: str) -> Iterator[str]:
+    if request.temporal_order is None:
+        yield interval
+        return
+    # The Catalog API paginates but does not guarantee chronological ordering.
+    # Exhaust the first eligible calendar year rather than paging through decades.
+    today = datetime.now(timezone.utc).date()
+    first = _COLLECTION_START[collection]
+    years = range(first.year, today.year + 1)
+    for year in (years if request.temporal_order == "earliest" else reversed(years)):
+        start = max(first, date(year, 1, 1))
+        end = min(today, date(year, 12, 31))
+        yield f"{start}T00:00:00Z/{end}T23:59:59.999999Z"
 
 def _parse_layer(raw: Any) -> str:
     if raw is None or raw == "":
@@ -1362,10 +1639,9 @@ def _normalize_scene(raw: dict[str, Any]) -> SceneRecord | None:
     collection = _optional_str(raw.get("collection") or props.get("collection") or _COLLECTION_S2)
     if scene_id is None or collection is None:
         return None
-    captured_text, captured_on = _parse_captured_at(
-        raw.get("datetime") or props.get("datetime") or props.get("captured_at")
-    )
-    if captured_text is None or captured_on is None:
+    timestamp = raw.get("datetime") or props.get("datetime") or props.get("captured_at")
+    captured_on, acquisition = _parse_captured_at(timestamp)
+    if captured_on is None:
         return None
     cloud = _as_float(
         raw.get("cloud_cover", raw.get("eo:cloud_cover", props.get("eo:cloud_cover", props.get("cloud_cover"))))
@@ -1378,39 +1654,30 @@ def _normalize_scene(raw: dict[str, Any]) -> SceneRecord | None:
         bbox = _bbox_from_values(list(raw_bbox))
     return SceneRecord(
         scene_id=scene_id,
-        captured_at=captured_text,
+        captured_at=captured_on.isoformat(),
         captured_on=captured_on,
         collection=collection,
         resolution_m=resolution,
         cloud_cover=cloud,
         bbox=bbox,
+        acquisition_time=acquisition,
+        geometry=raw.get("geometry"),
     )
 
-def _parse_captured_at(raw: Any) -> tuple[str | None, date | None]:
-    if raw is None or raw == "":
-        return None, None
-    if isinstance(raw, datetime):
-        moment = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
-        return moment.date().isoformat(), moment.date()
-    if isinstance(raw, date):
-        return raw.isoformat(), raw
-    if isinstance(raw, bool):
-        return None, None
+def _parse_captured_at(raw: Any) -> tuple[date | None, datetime | None]:
     if isinstance(raw, str):
         text = raw.strip()
-        if not text:
-            return None, None
-        iso = text.replace("Z", "+00:00")
+        if _DATE_RE.fullmatch(text):
+            return _parse_iso_date(text), None
         try:
-            moment = datetime.fromisoformat(iso)
+            raw = datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError:
-            parsed = _parse_iso_date(text[:10])
-            if parsed is None:
-                return None, None
-            return parsed.isoformat(), parsed
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        return moment.date().isoformat(), moment.date()
+            return None, None
+    if isinstance(raw, datetime):
+        moment = raw.astimezone(timezone.utc) if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+        return moment.date(), moment
+    if isinstance(raw, date):
+        return raw, None
     return None, None
 
 def _scene_matches(
@@ -1421,7 +1688,7 @@ def _scene_matches(
 ) -> bool:
     if resolution_m is not None and record.resolution_m > resolution_m:
         return False
-    if cloud_max is not None and record.cloud_cover is not None and record.cloud_cover > cloud_max:
+    if cloud_max is not None and (record.cloud_cover is None or record.cloud_cover > cloud_max):
         return False
     if spec is None or spec.window is None:
         return True
@@ -1430,14 +1697,17 @@ def _scene_matches(
 def _select_scene(records: list[SceneRecord], spec: TimeSpec | None) -> SceneRecord | None:
     if not records:
         return None
+    def cloud(item: SceneRecord) -> float:
+        return item.cloud_cover if item.cloud_cover is not None else math.inf
+
+    def acquisition(item: SceneRecord) -> datetime:
+        return item.acquisition_time or datetime.combine(item.captured_on, datetime.min.time(), tzinfo=timezone.utc)
+
     if spec is not None and spec.earliest:
-        return min(records, key=lambda item: (item.captured_on, item.cloud_cover or 100.0))
+        return min(records, key=lambda item: (acquisition(item), cloud(item)))
     if spec is not None and spec.latest:
-        return max(records, key=lambda item: (item.captured_on, -(item.cloud_cover or 100.0)))
-    return min(
-        records,
-        key=lambda item: (item.cloud_cover if item.cloud_cover is not None else 100.0, -item.captured_on.toordinal()),
-    )
+        return max(records, key=lambda item: (acquisition(item), -cloud(item)))
+    return min(records, key=lambda item: (cloud(item), -item.captured_on.toordinal()))
 
 def _apply_scene(session: SatelliteSession, record: SceneRecord) -> None:
     session.coverage = True
@@ -1492,6 +1762,7 @@ def restore_runtime_context(result: dict[str, Any], ctx: RuntimeContext) -> None
         session_id=session_id,
         provider=str(result.get("provider") or _PROVIDER_COPERNICUS),
         bbox=bbox,
+        polygon=_parse_polygon(result["applied"].get("area")) if isinstance(result.get("applied"), dict) else None,
         coverage=bool(result.get("coverage", False)),
         scene_id=_optional_str(result.get("scene_id")),
         captured_at=_optional_str(result.get("captured_at")),
@@ -1582,6 +1853,11 @@ def _ok(
     }
     if image_id is not None:
         result["image_id"] = image_id
+    if operation in {_OP_RETRIEVE, _OP_CHANGE_TIME}:
+        result["preview_usable"] = image_id is not None
+        result["preview_status"] = "available" if image_id else ("no_valid_pixels" if coverage else "no_scene")
+        if coverage and not image_id:
+            result["preview_note"] = "已命中目录场景，查询范围内没有可确认来自该场景且通过质量筛选的有效像元。"
     if available_dates is not None:
         result["available_dates"] = available_dates
     if heading is not None:
@@ -1590,7 +1866,7 @@ def _ok(
         result["tilt"] = tilt
     if ctx is not None:
         ctx.active_session = session.session_id
-        ctx.active_area = _bbox_applied(session.bbox)
+        ctx.active_area = {"polygon": _polygon_applied(session.polygon)} if session.polygon else _bbox_applied(session.bbox)
     return Observation(
         ok=True,
         result=_strip_forbidden(result),

@@ -32,7 +32,7 @@ from tool.contract import Observation, RuntimeContext, declared_inputs
 
 _DEFAULT_TOP_K = 10
 _TOP_K_MIN = 1
-_TOP_K_MAX = 50
+_TOP_K_MAX = 10
 _PROVIDER_AMAP = "amap"
 _PROVIDER_OPENCAGE = "opencage"
 _PROVIDER_NOMINATIM = "nominatim"
@@ -333,7 +333,7 @@ def execute_geocode(
             raise GeocodeInputError("缺少必填输入 query", "missing_input")
         direction_in = _parse_direction(inputs.get("direction"))
         area = _parse_area(_resolve_area(inputs.get("area"), ctx))
-        top_k = _parse_top_k(None)
+        top_k = _parse_top_k(inputs.get("top_k"))
         direction, location = _resolve_lookup(direction_in, query)
         country_code = inputs.get("country_code")
         if country_code is not None:
@@ -572,7 +572,9 @@ def _parse_top_k(raw: Any) -> int:
     value = _as_int(raw)
     if value is None:
         raise GeocodeInputError("top_k 必须是整数", "invalid_top_k")
-    return max(_TOP_K_MIN, min(_TOP_K_MAX, value))
+    if not _TOP_K_MIN <= value <= _TOP_K_MAX:
+        raise GeocodeInputError("top_k 必须在 1 到 10 之间", "invalid_top_k")
+    return value
 
 def _resolve_area(raw: Any, ctx: RuntimeContext | None) -> Any:
     if raw == "$active_area" and ctx is not None:
@@ -1018,6 +1020,13 @@ def _normalize_hit(
         parsed = _parse_location_string(location, crs=crs)
     if parsed is not None:
         hit["location"] = parsed
+    raw_bbox = item.get("bbox")
+    if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) == 4:
+        west, south, east, north = map(_as_float, raw_bbox)
+        if (west is not None and east is not None and -180 <= west < east <= 180
+                and south is not None and north is not None and -90 <= south < north <= 90):
+            bbox = _bbox_to_wgs84(BBox(west, south, east, north), crs)
+            hit["bbox"] = [bbox.west, bbox.south, bbox.east, bbox.north]
     return hit
 
 def _normalize_amap_geocode(

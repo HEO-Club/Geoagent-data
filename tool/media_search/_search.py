@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from calendar import monthrange
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any, Protocol, runtime_checkable
@@ -22,6 +23,7 @@ from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._http_retry import read_with_retry
 from tool._network_errors import classify_network_error
 from tool.contract import Observation, RuntimeContext
+from tool.media_search._results import register_hits
 
 _DEFAULT_TOP_K = 10
 _TOP_K_MIN = 1
@@ -49,6 +51,7 @@ _DEFAULT_GEO_RADIUS_M = 5000
 _YEAR_MIN = 1000
 _YEAR_MAX = 2100
 _YEAR_RE = re.compile(r"^(\d{4})$")
+_MONTH_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})(?![\d-])")
 _YEAR_RANGE_RE = re.compile(r"^(\d{4})\s*[-–—至到]\s*(\d{4})$")
 _DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})$")
 _DATE_RANGE_RE = re.compile(
@@ -365,11 +368,7 @@ def _run_search(
     except EngineUnavailableError as exc:
         return _fail(_redact_secrets(str(exc)), exc.error_code)
 
-    results = []
-    for item in hits:
-        row = dict(item)
-        row["result_id"] = f"ms_{len(results) + 1}"
-        results.append(row)
+    results = register_hits(hits, ctx)
 
     applied: dict[str, Any] = {
         "provider": used_names[0] if len(used_names) == 1 else "+".join(used_names),
@@ -485,11 +484,16 @@ def _geo_from_corners(
     max_lat: float,
     max_lon: float,
 ) -> GeoArea | None:
+    if not (-90 <= min_lat <= max_lat <= 90 and -180 <= min_lon <= 180 and -180 <= max_lon <= 180):
+        return None
     lat = (min_lat + max_lat) / 2.0
-    lon = (min_lon + max_lon) / 2.0
+    span_lon = max_lon - min_lon
+    if span_lon < 0:  # A west > east bbox crosses the antimeridian.
+        span_lon += 360.0
+    lon = (min_lon + span_lon / 2.0 + 180.0) % 360.0 - 180.0
     center_lat_rad = math.radians(lat)
     lat_m = abs(max_lat - min_lat) * 111320.0 / 2.0
-    lon_m = abs(max_lon - min_lon) * 111320.0 * math.cos(center_lat_rad) / 2.0
+    lon_m = span_lon * 111320.0 * math.cos(center_lat_rad) / 2.0
     radius = int(round(math.hypot(lat_m, lon_m)))
     return _validated_geo(lat, lon, radius)
 
@@ -571,6 +575,10 @@ def _parse_time_range(raw: Any) -> tuple[TimeWindow | None, Any | None]:
             value = int(year.group(1))
             if _YEAR_MIN <= value <= _YEAR_MAX:
                 return TimeWindow(date(value, 1, 1), date(value, 12, 31)), None
+        month = _MONTH_RE.fullmatch(text)
+        if month:
+            bounds = _month_bounds(month)
+            return (TimeWindow(*bounds), None) if bounds else (None, raw)
         year_range = _YEAR_RANGE_RE.fullmatch(text)
         if year_range:
             start, end = int(year_range.group(1)), int(year_range.group(2))
@@ -611,7 +619,17 @@ def _bound_to_date(raw: Any, *, start: bool) -> date | None:
         value = int(text)
         if _YEAR_MIN <= value <= _YEAR_MAX:
             return date(value, 1, 1) if start else date(value, 12, 31)
+    month = _MONTH_RE.fullmatch(text)
+    if month:
+        bounds = _month_bounds(month)
+        return bounds[0 if start else 1] if bounds else None
     return _parse_iso_date(text)
+
+def _month_bounds(match: re.Match[str]) -> tuple[date, date] | None:
+    year, month = map(int, match.groups())
+    if not _YEAR_MIN <= year <= _YEAR_MAX or not 1 <= month <= 12:
+        return None
+    return date(year, month, 1), date(year, month, monthrange(year, month)[1])
 
 def _parse_iso_date(text: str) -> date | None:
     try:
@@ -1003,24 +1021,23 @@ def _captured_bounds(raw: Any) -> tuple[date, date] | None:
     iso_day = _ISO_DATE_RE.search(text)
     if iso_day:
         parsed = _parse_iso_date(iso_day.group(1))
-        if parsed is not None:
-            return parsed, parsed
-    if _YEAR_RE.fullmatch(text):
-        year = int(text)
-        if _YEAR_MIN <= year <= _YEAR_MAX:
-            return date(year, 1, 1), date(year, 12, 31)
-    years = [
-        int(match.group(1))
-        for match in _YEAR_IN_TEXT_RE.finditer(text)
-        if _YEAR_MIN <= int(match.group(1)) <= _YEAR_MAX
-    ]
-    if len(years) == 1:
-        year = years[0]
-        return date(year, 1, 1), date(year, 12, 31)
-    if len(years) >= 2:
-        lo, hi = min(years), max(years)
-        return date(lo, 1, 1), date(hi, 12, 31)
-    return None
+        return (parsed, parsed) if parsed is not None else None
+    periods = []
+    for token in _YEAR_IN_TEXT_RE.finditer(text):
+        year = int(token.group(1))
+        if not _YEAR_MIN <= year <= _YEAR_MAX:
+            continue
+        month = _MONTH_RE.match(text, token.start())
+        if month:
+            bounds = _month_bounds(month)
+            if bounds is None:
+                return None
+            periods.append(bounds)
+        else:
+            periods.append((date(year, 1, 1), date(year, 12, 31)))
+    if not periods:
+        return None
+    return min(start for start, _ in periods), max(end for _, end in periods)
 
 def _strip_html(raw: str) -> str:
     text = html.unescape(raw)

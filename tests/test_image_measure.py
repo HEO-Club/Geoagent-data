@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pytest
 from PIL import Image
+from PIL.ExifTags import Base
 
 from tool import execute
 from tool.contract import Observation, RuntimeContext
@@ -59,6 +61,22 @@ def test_bbox_distance_uses_longer_side(tmp_path: Path) -> None:
     assert "无尺度参照" in "".join(observation.result["assumptions"])
     assert "米" not in str(observation.result["value"])
     assert observation.result["unit"] != "m"
+
+
+@pytest.mark.parametrize("target_axis", ["vertical", None])
+def test_horizontal_reference_scales_target_height(tmp_path: Path, target_axis) -> None:
+    inputs = {"measurement": "distance", "region": [0, 0, 6, 20],
+              "reference": {"region": [0, 0, 10, 4], "known_length": 5, "unit": "m", "axis": "horizontal"}}
+    if target_axis:
+        inputs["axis"] = target_axis
+    result = _measure(tmp_path, inputs=inputs)
+    assert result.ok and result.result["value"] == 10.0
+    assert result.result["pixel_value"] == 20.0
+    assert result.result["applied"].get("axis") == target_axis
+    assert result.result["reference_applied"]["axis"] == "horizontal"
+    inputs["measurement"] = "ratio"
+    ratio = _measure(tmp_path, inputs=inputs)
+    assert ratio.ok and ratio.result["value"] == 2
 
 
 def test_bbox_distance_axis_override(tmp_path: Path) -> None:
@@ -230,6 +248,26 @@ def test_area_pixels_and_scaled_area(tmp_path: Path) -> None:
     assert any("未做透视" in item for item in scaled.result["assumptions"])
 
 
+@pytest.mark.parametrize(("alpha", "hex_color"), [(0, "#808080"), (128, "#c04040"), (255, "#ff0000")])
+def test_measure_color_uses_visible_alpha_composite(tmp_path, alpha, hex_color):
+    path = tmp_path / "red.png"
+    Image.new("RGBA", (12, 12), (255, 0, 0, alpha)).save(path)
+    result = _measure(tmp_path, source=path, inputs={"measurement": "color"})
+    assert result.ok and result.result["value"]["hex"] == hex_color
+
+
+def test_measure_transparent_16bit_keys_before_converting_to_display_range(tmp_path):
+    import numpy as np
+
+    path = tmp_path / "gray16.png"
+    samples = np.array([[514, 515, 32896, 65535]], dtype=np.uint16)
+    Image.fromarray(samples).save(path, transparency=514)
+    for index, value in enumerate(("#808080", "#020202", "#808080", "#ffffff")):
+        region = {"x1": index, "y1": 0, "x2": index + 1, "y2": 1, "coordinate_space": "pixels"}
+        result = _measure(tmp_path, source=path, inputs={"measurement": "color", "region": region})
+        assert result.ok and result.result["value"]["hex"] == value
+
+
 def test_color_region_mean_and_full_image(tmp_path: Path) -> None:
     source = _solid(tmp_path / "red.png", (12, 34, 56), width=16, height=12)
     region = _measure(
@@ -355,6 +393,51 @@ def test_segment_distance(tmp_path: Path) -> None:
     assert observation.result["method"] == "segment_length"
     assert observation.result["value"] == 30.0
     assert observation.result["unit"] == "px"
+
+
+@pytest.mark.parametrize(("start", "end", "visible"), [
+    ([-10, 0], [10, 20], [[0, 10], [10, 20]]),
+    ([50, 5], [-10, 5], [[40, 5], [0, 5]]),
+    ([40, 0], [40, 24], [[40, 0], [40, 24]]),
+    ([41, 1], [50, 20], None),
+    ([-1, 1], [1, -1], None),
+])
+def test_measure_clips_segment_to_image_before_measuring(tmp_path, start, end, visible):
+    obs = _measure(tmp_path, inputs={"measurement": "distance", "region": {
+        "p1": start, "p2": end, "coordinate_space": "pixels",
+    }})
+    if visible is None:
+        assert not obs.ok and obs.error_code == "invalid_region"
+    else:
+        assert obs.ok and obs.result["applied"]["region"] == visible
+        assert obs.result["value"] == pytest.approx(math.dist(*visible))
+
+
+@pytest.mark.parametrize("segment", [
+    {"p1": [0, 0], "p2": [1, 0]},
+    {"x1": 0, "y1": 0, "x2": 1, "y2": 0},
+])
+@pytest.mark.parametrize(("space", "expected"), [("pixels", 1), ("normalized", 40), ("auto", 40)])
+def test_segment_coordinate_space(tmp_path, segment, space, expected):
+    observation = _measure(tmp_path, inputs={"measurement": "distance", "region": {
+        **segment, "coordinate_space": space,
+    }})
+    assert observation.ok and observation.result["value"] == expected
+
+
+def test_rotated_photo_measurements_use_display_coordinates(tmp_path):
+    path = tmp_path / "rotated.jpg"
+    image = Image.new("RGB", (40, 20), "red")
+    image.paste("blue", (20, 0, 40, 20))
+    exif = image.getexif()
+    exif[Base.Orientation] = 6
+    image.save(path, exif=exif)
+    region = [4, 26, 8, 30]
+    color = _measure(tmp_path, source=path, inputs={"measurement": "color", "region": region})
+    assert color.ok
+    assert color.result["value"]["b"] > 230 and color.result["value"]["r"] < 20
+    area = _measure(tmp_path, source=path, inputs={"measurement": "area", "region": region})
+    assert area.ok and area.result["value"] == 16
 
 
 def test_json_string_reference(tmp_path: Path) -> None:

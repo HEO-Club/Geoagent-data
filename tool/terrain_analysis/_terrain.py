@@ -12,13 +12,20 @@ import urllib.request
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from http.client import HTTPException
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
-from pyproj import Geod, Transformer
+from pyproj import CRS, Geod, Transformer
+from pyproj.enums import TransformDirection
+from pyproj.exceptions import ProjError
+from shapely import intersects_xy
+from shapely.geometry import Polygon
 
+from tool._crs import CRS_GCJ02, normalize_crs_tag, to_wgs84, transform_bbox
+from tool._dem import ElevationUnitError, read_elevations, sample_elevation
 from tool._gate import allow_real_api as _allow_real_api
 from tool._gate import load_tool_dotenv as _load_dotenv
 from tool._http_retry import read_with_retry
@@ -93,7 +100,7 @@ _FORBIDDEN_KEYS = frozenset(
         "taken_at",
     }
 )
-_ASSUMPTION_METHOD = "坡度与坡向按 Horn 1981 在 DEM 上计算，等同 GDAL gdaldem，未使用 QGIS Processing"
+_ASSUMPTION_METHOD = "坡度与坡向使用 Horn 梯度和栅格仿射变换。坡向自北顺时针计，投影栅格以投影网格北为基准"
 _ASSUMPTION_STATS = "统计值来自栅格像元，不是野外实测局部高差"
 _ASSUMPTION_COORD = "无法唯一判定时，坐标串按 lon,lat 解析"
 _ASSUMPTION_NO_GEOCODE = "本执行器不解析纯地名，需要 bbox 或中心点加半径"
@@ -156,51 +163,32 @@ class DemGrid:
     dataset: str = "local_grid"
     to_raster: Callable[[float, float], tuple[float, float]] | None = None
 
+    def __post_init__(self) -> None:
+        transformer = _raster_transformer(self.crs)
+        if self.to_raster is None and transformer is not None:
+            self.to_raster = transformer.transform
+
     def sample(self, lon: float, lat: float) -> float | None:
         """双线性采样高程；越界或 nodata 返回 None。"""
 
         x, y = (lon, lat) if self.to_raster is None else self.to_raster(lon, lat)
         col, row = _world_to_pixel(self.transform, x, y)
-        rows, cols = self.values.shape
-        if col < 0.0 or row < 0.0 or col > cols or row > rows:
-            return None
-        if cols == 1 or rows == 1:
-            c_i = min(max(int(col), 0), cols - 1)
-            r_i = min(max(int(row), 0), rows - 1)
-            return _finite_elev(self.values[r_i, c_i], self.nodata)
-        c_f = col - 0.5
-        r_f = row - 0.5
-        c0 = int(math.floor(c_f))
-        r0 = int(math.floor(r_f))
-        c1 = c0 + 1
-        r1 = r0 + 1
-        if c0 < 0 or r0 < 0 or c1 >= cols or r1 >= rows:
-            c_i = min(max(int(math.floor(col)), 0), cols - 1)
-            r_i = min(max(int(math.floor(row)), 0), rows - 1)
-            return _finite_elev(self.values[r_i, c_i], self.nodata)
-        dc = c_f - c0
-        dr = r_f - r0
-        v00 = _finite_elev(self.values[r0, c0], self.nodata)
-        v10 = _finite_elev(self.values[r0, c1], self.nodata)
-        v01 = _finite_elev(self.values[r1, c0], self.nodata)
-        v11 = _finite_elev(self.values[r1, c1], self.nodata)
-        if v00 is None or v10 is None or v01 is None or v11 is None:
-            return None
-        top = v00 * (1.0 - dc) + v10 * dc
-        bottom = v01 * (1.0 - dc) + v11 * dc
-        return top * (1.0 - dr) + bottom * dr
+        return sample_elevation(self.values, col, row, self.nodata)
 
     def resolution_m(self) -> float:
         """由仿射与纬度估算像元米制边长。"""
 
-        a, b, _c, d, e, f = self.transform
-        px = math.hypot(a, d)
-        py = math.hypot(b, e)
-        native = (px + py) / 2.0 if (px + py) > 0 else 1.0
-        if _crs_is_geographic(self.crs):
-            mid_lat = f + e * (self.values.shape[0] / 2.0)
-            return max(native * _METERS_PER_DEG_LAT * max(math.cos(math.radians(mid_lat)), 0.2), 1.0)
-        return max(native, 1.0)
+        a, b, c, d, e, f = self.transform
+        rows, cols = self.values.shape
+        x = c + (a * cols + b * rows) / 2
+        y = f + (d * cols + e * rows) / 2
+        xs = [x - a / 2, x - b / 2, x + a / 2, x + b / 2]
+        ys = [y - d / 2, y - e / 2, y + d / 2, y + e / 2]
+        transformer = _raster_transformer(self.crs)
+        if transformer is not None:
+            xs, ys = transformer.transform(xs, ys, direction=TransformDirection.INVERSE)
+        _, _, distances = _GEOD.inv(xs[:2], ys[:2], xs[2:], ys[2:])
+        return max(sum(distances) / 2, 1.0)
 
     def bbox(self) -> BBox:
         """像素角点围成的轴对齐范围。"""
@@ -211,6 +199,16 @@ class DemGrid:
         ys = [f, f + d * cols, f + e * rows, f + d * cols + e * rows]
         return BBox(west=min(xs), south=min(ys), east=max(xs), north=max(ys))
 
+    def wgs84_bbox(self) -> BBox:
+        bounds = self.bbox()
+        transformer = _raster_transformer(self.crs)
+        if transformer is None:
+            return bounds
+        return BBox(*transformer.transform_bounds(
+            bounds.west, bounds.south, bounds.east, bounds.north,
+            direction=TransformDirection.INVERSE,
+        ))
+
 @dataclass(frozen=True)
 class ProfilePoint:
     """剖面上的一个采样点。"""
@@ -220,6 +218,7 @@ class ProfilePoint:
     distance_m: float
     elevation_m: float
     slope_deg: float | None = None
+    part_index: int | None = None
 
 @runtime_checkable
 class DemProvider(Protocol):
@@ -300,7 +299,8 @@ def _run(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observation:
     declared = declared_inputs(raw, "area", "path", "metrics")
     metrics = _parse_metrics(declared.get("metrics"))
     area = _parse_area(_resolve_area(declared.get("area"), ctx))
-    path = _parse_path(declared.get("path"), ctx)
+    parts = _parse_path(declared.get("path"), ctx)
+    path = [point for part in parts for point in part]
     if area is None and not path:
         raise TerrainInputError("缺少必填输入 area 或 path", "missing_input")
     if _METRIC_PROFILE in metrics and not path:
@@ -308,8 +308,29 @@ def _run(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observation:
     dem, dem_source = _resolve_dem(raw, ctx, area=area, path=path)
     clip = _analysis_bbox(area, path, dem)
     elev, slope, aspect, tri = _horn_fields(dem)
-    mask = _clip_mask(dem, clip)
-    valid = mask & np.isfinite(elev)
+    samples: list[ProfilePoint] = []
+    if _METRIC_PROFILE in metrics or area is None:
+        offset = 0.0
+        for index, part in enumerate(parts):
+            samples.extend(_sample_path(part, dem, slope=slope, offset=offset,
+                                        part_index=index if len(parts) > 1 else None))
+            offset = samples[-1].distance_m
+    if area is None:
+        # Elevation and slope use the same observations as the profile. Aspect
+        # and TRI are the local raster derivatives at each sampled position.
+        rows, cols = dem.values.shape
+        indices = []
+        for point in samples:
+            x, y = (point.lon, point.lat) if dem.to_raster is None else dem.to_raster(point.lon, point.lat)
+            col, row = _world_to_pixel(dem.transform, x, y)
+            indices.append((min(int(row), rows - 1), min(int(col), cols - 1)))
+        row_idx, col_idx = np.asarray(indices, dtype=int).T
+        aspect, tri = aspect[row_idx, col_idx], tri[row_idx, col_idx]
+        elev = np.array([s.elevation_m for s in samples])
+        slope = np.array([s.slope_deg for s in samples], dtype=float)
+        valid = np.isfinite(elev)
+    else:
+        valid = _clip_mask(dem, clip, area) & np.isfinite(elev)
     if not np.any(valid):
         raise EngineUnavailableError("区域不在地形覆盖范围内或为 nodata")
     coarse = dem.resolution_m() >= _COARSE_RES_M
@@ -322,10 +343,7 @@ def _run(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observation:
         valid=valid,
         coarse=coarse,
     )
-    profile: list[dict[str, Any]] | None = None
-    if path and (_METRIC_PROFILE in metrics or not area):
-        profile = _profile_payload(path, dem, slope=slope, coarse=coarse)
-    coverage_bbox = clip if clip is not None else dem.bbox()
+    coverage_bbox = clip if clip is not None else dem.wgs84_bbox()
     result: dict[str, Any] = {
         "operation": _OP,
         "method": _METHOD,
@@ -335,20 +353,25 @@ def _run(inputs: dict[str, Any], ctx: RuntimeContext | None) -> Observation:
         "crs": dem.crs,
         "coverage": {
             "bbox": [coverage_bbox.west, coverage_bbox.south, coverage_bbox.east, coverage_bbox.north],
+            "crs": _CRS_WGS84,
             "kind": dem.kind,
         },
         "statistics": statistics,
         "ellipsoid": _ELLIPSOID,
         "applied": {
             "area": None if area is None else area.applied,
-            "path": _path_applied(path),
+            "path": _path_applied(path) if len(parts) <= 1 else {
+                "type": "MultiLineString",
+                "coordinates": [[[p.lon, p.lat] for p in part] for part in parts],
+            },
+            "statistics_scope": "path" if area is None else "area",
             "dem_source": dem_source,
             "sample_count": int(np.count_nonzero(valid)),
         },
         "assumptions": _assumptions(dem=dem, dem_source=dem_source, coarse=coarse),
     }
-    if profile is not None:
-        result["profile"] = profile
+    if samples:
+        result["profile"] = _profile_payload(samples, coarse=coarse)
     observation = _ok(result)
     terrain_path = _persist_dem_artifact(dem, ctx)
     if terrain_path is not None:
@@ -498,14 +521,18 @@ def _parse_area(raw: Any) -> ParsedArea | None:
                 return ParsedArea(center=point, applied={"lon": point.lon, "lat": point.lat})
         raise TerrainInputError("area 无法解析为 bbox 或多边形", "invalid_input")
     if isinstance(raw, dict):
+        crs = _input_crs(raw)
         polygon_raw = raw.get("polygon")
         if polygon_raw is not None:
-            polygon = _polygon_from_points(polygon_raw)
+            polygon = _polygon_from_points(polygon_raw, crs)
             if polygon is not None:
                 return ParsedArea(polygon=polygon, applied=_polygon_applied(polygon))
             raise TerrainInputError("area.polygon 无法解析", "invalid_input")
         bbox = _bbox_from_mapping(raw)
         if bbox is not None:
+            if crs == CRS_GCJ02:
+                bbox = BBox(*transform_bbox(bbox.west, bbox.south, bbox.east, bbox.north,
+                                           from_crs=crs, to_crs=_CRS_WGS84))
             return ParsedArea(bbox=bbox, applied=_bbox_applied(bbox))
         center = _center_from_mapping(raw)
         if center is not None:
@@ -526,46 +553,59 @@ def _parse_area(raw: Any) -> ParsedArea | None:
         raise TerrainInputError("area 无法解析为地理范围", "invalid_input")
     raise TerrainInputError("area 无法解析为地理范围", "invalid_input")
 
-def _parse_path(raw: Any, ctx: RuntimeContext | None) -> list[GeoPoint]:
+def _parse_path(raw: Any, ctx: RuntimeContext | None, crs: str = _CRS_WGS84) -> list[list[GeoPoint]]:
     if raw is None or raw == "":
         return []
     resolved = _resolve_ref(raw, ctx, field="path")
     if isinstance(resolved, str):
         resolved = _maybe_json(resolved.strip())
         if isinstance(resolved, str):
-            points = _points_from_text(resolved)
+            points = _points_from_text(resolved, crs)
             if points:
-                return points
+                return [points]
             if _looks_like_place_name(resolved):
                 raise TerrainInputError("path 必须是真实坐标，不能用地名替代", "invalid_input")
             raise TerrainInputError("path 无法解析为剖面线", "invalid_input")
     if isinstance(resolved, dict):
+        crs = _input_crs(resolved, crs)
         geom = resolved.get("geometry") if resolved.get("type") == "Feature" else resolved
         if isinstance(geom, dict):
+            crs = _input_crs(geom, crs)
             geom_type = geom.get("type")
             coords = geom.get("coordinates")
             if geom_type == "LineString" and isinstance(coords, list):
-                return [_require_point(item, field="path") for item in coords]
-            if geom_type == "MultiLineString" and isinstance(coords, list) and coords:
-                first = coords[0]
-                if isinstance(first, list):
-                    return [_require_point(item, field="path") for item in first]
+                if not coords:
+                    raise TerrainInputError("path 缺少坐标点", "invalid_input")
+                return [[_require_point(item, field="path", crs=crs) for item in coords]]
+            if geom_type == "MultiLineString":
+                if not isinstance(coords, (tuple, list)) or not coords:
+                    raise TerrainInputError("MultiLineString 缺少线段", "invalid_input")
+                parts: list[list[GeoPoint]] = []
+                for line in coords:
+                    if not isinstance(line, (list, tuple)) or len(line) < 2:
+                        raise TerrainInputError("MultiLineString 每段至少需要两个坐标点", "invalid_input")
+                    points = [_require_point(item, field="path", crs=crs) for item in line]
+                    if parts and parts[-1][-1] == points[0]:
+                        parts[-1].extend(points[1:])
+                    else:
+                        parts.append(points)
+                return parts
             if geom_type == "Point":
-                return [_require_point(coords, field="path")]
+                return [[_require_point(coords, field="path", crs=crs)]]
         nested = resolved.get("path") or resolved.get("coordinates") or resolved.get("points")
         if nested is not None and nested is not resolved:
-            return _parse_path(nested, ctx)
-        point = _parse_point(resolved)
+            return _parse_path(nested, ctx, crs)
+        point = _parse_point(resolved, crs)
         if point is not None:
-            return [point]
+            return [[point]]
         raise TerrainInputError("path 无法解析为剖面线", "invalid_input")
     if isinstance(resolved, (list, tuple)):
         if resolved and all(isinstance(item, (int, float, str)) or item is None for item in resolved[:2]) and _is_coord_pair(resolved):
-            return [_require_point(resolved, field="path")]
-        points = [_require_point(item, field="path") for item in resolved]
+            return [[_require_point(resolved, field="path", crs=crs)]]
+        points = [_require_point(item, field="path", crs=crs) for item in resolved]
         if len(points) < 1:
             raise TerrainInputError("path 至少需要一个坐标点", "invalid_input")
-        return points
+        return [points]
     if _looks_like_place_name(raw) or _looks_like_place_name(resolved):
         raise TerrainInputError("path 必须是真实坐标，不能用地名替代", "invalid_input")
     raise TerrainInputError("path 无法解析为剖面线", "invalid_input")
@@ -694,7 +734,7 @@ def _analysis_bbox(area: ParsedArea | None, path: list[GeoPoint], dem: DemGrid) 
     bbox = _bbox_from_area(area) or _bbox_from_path(path)
     if bbox is None:
         return None
-    cover = dem.bbox()
+    cover = dem.wgs84_bbox()
     west = max(bbox.west, cover.west)
     south = max(bbox.south, cover.south)
     east = min(bbox.east, cover.east)
@@ -724,12 +764,9 @@ def _horn_fields(dem: DemGrid) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
     g = elev[2:, :-2]
     h = elev[2:, 1:-1]
     i = elev[2:, 2:]
-    xres, yres = _cellsize_meters(dem, rows=rows, cols=cols)
-    xres_i = xres[1:-1, 1:-1] if xres.ndim == 2 else xres
-    yres_i = yres[1:-1, 1:-1] if isinstance(yres, np.ndarray) and yres.ndim == 2 else yres
-    dzdx = ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / (8.0 * xres_i)
-    # 北为正：北行 a,b,c 减南行 g,h,i
-    dzdy = ((a + 2.0 * b + c) - (g + 2.0 * h + i)) / (8.0 * yres_i)
+    dz_dcol = ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / 8.0
+    dz_drow = ((g + 2.0 * h + i) - (a + 2.0 * b + c)) / 8.0
+    dzdx, dzdy = _metric_gradient(dem, dz_dcol, dz_drow)
     slope_rad = np.arctan(np.sqrt(dzdx * dzdx + dzdy * dzdy))
     slope_deg = np.degrees(slope_rad)
     aspect_deg = (np.degrees(np.arctan2(-dzdx, -dzdy)) + 360.0) % 360.0
@@ -744,37 +781,84 @@ def _horn_fields(dem: DemGrid) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
     neighbors = windows[:, :, neighbor_mask]
     diff = neighbors - center[:, :, None]
     tri_interior = np.sqrt(np.nansum(diff * diff, axis=-1))
-    tri[1:-1, 1:-1] = np.where(np.isfinite(center), tri_interior, np.nan)
+    observed = np.isfinite(center) & np.any(np.isfinite(neighbors), axis=-1)
+    tri[1:-1, 1:-1] = np.where(observed, tri_interior, np.nan)
     return elev, slope, aspect, tri
 
-def _cellsize_meters(dem: DemGrid, *, rows: int, cols: int) -> tuple[np.ndarray | float, np.ndarray | float]:
-    a, b, _c, d, e, f = dem.transform
-    px = math.hypot(a, d) if (a or d) else abs(a) or 1.0
-    py = math.hypot(b, e) if (b or e) else abs(e) or 1.0
-    if not _crs_is_geographic(dem.crs):
-        return max(px, 1e-6), max(py, 1e-6)
-    row_idx = np.arange(rows, dtype=float)
-    col_mid = (cols - 1) / 2.0
-    lat = f + e * (row_idx + 0.5) + d * (col_mid + 0.5)
-    meters_lon = _METERS_PER_DEG_LAT * np.clip(np.cos(np.radians(lat)), 0.2, None)
-    xres = np.broadcast_to((px * meters_lon)[:, None], (rows, cols)).astype(float)
-    yres = np.full((rows, cols), max(py * _METERS_PER_DEG_LAT, 1e-6), dtype=float)
-    return np.maximum(xres, 1e-6), yres
+def _metric_gradient(dem: DemGrid, dz_dcol: np.ndarray, dz_drow: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    # The raster affine maps column and row offsets to native CRS coordinates.
+    # Gradients transform by its inverse transpose, including rotation and reflection.
+    a, b, c, d, e, f = dem.transform
+    det = a * e - b * d
+    if det == 0 or not math.isfinite(det):
+        raise TerrainInputError("地形仿射变换不可逆", "invalid_input")
+    dzdx = (e * dz_dcol - d * dz_drow) / det
+    dzdy = (a * dz_drow - b * dz_dcol) / det
+    crs = _raster_crs(dem.crs)
+    if not crs.is_geographic:
+        # Measure both projected axes against true east and north at each cell.
+        # A metre in the map can span a different ground distance and grid north
+        # can differ from true north (e.g. Web Mercator and polar projections).
+        transformer = _raster_transformer(dem.crs)
+        step = 1.0 / crs.axis_info[0].unit_conversion_factor
+        cols = np.arange(dzdx.shape[1]) + 1.5
+        east = np.empty_like(dzdx)
+        north = np.empty_like(dzdy)
+        batch = max(1, 65536 // len(cols))
+        for first in range(0, dzdx.shape[0], batch):
+            block = slice(first, min(first + batch, dzdx.shape[0]))
+            rows = np.arange(block.start, block.stop)[:, None] + 1.5
+            x = c + a * cols + b * rows
+            y = f + d * cols + e * rows
+            inv = TransformDirection.INVERSE
+            lon, lat = transformer.transform(x, y, direction=inv)
+            along_x = transformer.transform(x + step, y, direction=inv)
+            along_y = transformer.transform(x, y + step, direction=inv)
+            ax, _, mx = _GEOD.inv(lon, lat, *along_x)
+            ay, _, my = _GEOD.inv(lon, lat, *along_y)
+            ax, ay = np.radians(ax), np.radians(ay)
+            ex, nx = mx * np.sin(ax), mx * np.cos(ax)
+            ey, ny = my * np.sin(ay), my * np.cos(ay)
+            area = ex * ny - ey * nx
+            area = np.where(np.abs(area) > 1e-20, area, np.nan)
+            east[block] = step * (ny * dzdx[block] - nx * dzdy[block]) / area
+            north[block] = step * (ex * dzdy[block] - ey * dzdx[block]) / area
+        return east, north
 
-def _clip_mask(dem: DemGrid, clip: BBox | None) -> np.ndarray:
+    # Ellipsoid radii of curvature at the interior cell centres.
+    rad_per_unit = crs.axis_info[0].unit_conversion_factor
+    rows, cols = dz_dcol.shape
+    lat = (f + e * (np.arange(rows)[:, None] + 1.5)) * rad_per_unit
+    if d:
+        lat = lat + d * (np.arange(cols) + 1.5) * rad_per_unit
+    geod = crs.get_geod()
+    w = np.sqrt(1 - geod.es * np.sin(lat) ** 2)
+    east_scale = geod.a * np.cos(lat) / w * rad_per_unit
+    north_scale = geod.a * (1 - geod.es) / w**3 * rad_per_unit
+    return dzdx / np.where(np.abs(lat) < np.pi / 2, east_scale, np.nan), dzdy / north_scale
+
+def _clip_mask(dem: DemGrid, clip: BBox | None, area: ParsedArea | None) -> np.ndarray:
     rows, cols = dem.values.shape
-    mask = np.ones((rows, cols), dtype=bool)
     if clip is None:
-        return mask
+        return np.ones((rows, cols), dtype=bool)
     a, b, c, d, e, f = dem.transform
     row_idx = np.arange(rows, dtype=float)[:, None]
     col_idx = np.arange(cols, dtype=float)[None, :]
     xs = c + a * (col_idx + 0.5) + b * (row_idx + 0.5)
     ys = f + d * (col_idx + 0.5) + e * (row_idx + 0.5)
-    if dem.to_raster is not None:
-        # 覆盖范围已按栅格 CRS 的 bbox 裁切；像元中心仍按仿射判断。
-        pass
-    return (xs >= clip.west) & (xs <= clip.east) & (ys >= clip.south) & (ys <= clip.north)
+    transformer = _raster_transformer(dem.crs)
+    if transformer is not None:
+        xs, ys = transformer.transform(xs, ys, direction=TransformDirection.INVERSE)
+    mask = (xs >= clip.west) & (xs <= clip.east) & (ys >= clip.south) & (ys <= clip.north)
+    if area is not None and area.polygon is not None:
+        mask[mask] = intersects_xy(Polygon(area.polygon), xs[mask], ys[mask])
+    elif area is not None and area.center is not None and area.radius_m is not None:
+        lons, lats = xs[mask], ys[mask]
+        _, _, distances = _GEOD.inv(
+            np.full_like(lons, area.center.lon), np.full_like(lats, area.center.lat), lons, lats,
+        )
+        mask[mask] = distances <= area.radius_m
+    return mask
 
 def _statistics(
     metrics: list[str],
@@ -808,13 +892,12 @@ def _statistics(
             }
     if _METRIC_ASPECT in metrics:
         aspect_vals = aspect[valid & np.isfinite(aspect)]
+        observed_slopes = slope[valid & np.isfinite(slope)]
         payload["aspect"] = {
             "mean_deg": _circular_mean_deg(aspect_vals),
             "flat_fraction": _quantize(
-                float(np.count_nonzero(valid & ~np.isfinite(aspect)) / max(np.count_nonzero(valid), 1)),
-                coarse=False,
-                digits=3,
-            ),
+                float(np.mean(observed_slopes < _FLAT_SLOPE_DEG)), coarse=False, digits=3,
+            ) if observed_slopes.size else None,
         }
     if _METRIC_RELIEF in metrics:
         relief_m = float(np.nanmax(elev_vals) - np.nanmin(elev_vals))
@@ -823,19 +906,16 @@ def _statistics(
         tri_vals = tri[valid & np.isfinite(tri)]
         payload["relief"] = {
             "relief_m": _quantize(relief_m, coarse=coarse),
-            "relief_class": _relief_class(relief_m, mean_slope),
+            "relief_class": _relief_class(relief_m, mean_slope) if elev_vals.size >= 2 else None,
             "tri_m": _quantize(float(np.nanmean(tri_vals)), coarse=coarse) if tri_vals.size else None,
         }
     return payload
 
 def _profile_payload(
-    path: list[GeoPoint],
-    dem: DemGrid,
+    samples: list[ProfilePoint],
     *,
-    slope: np.ndarray,
     coarse: bool,
 ) -> list[dict[str, Any]]:
-    samples = _sample_path(path, dem, slope=slope)
     if len(samples) > _PROFILE_MAX:
         last = len(samples) - 1
         chosen = {0, last}
@@ -852,10 +932,13 @@ def _profile_payload(
         }
         if item.slope_deg is not None:
             point["slope_deg"] = _quantize(item.slope_deg, coarse=False, digits=1)
+        if item.part_index is not None:
+            point["part_index"] = item.part_index
         payload.append(point)
     return payload
 
-def _sample_path(path: list[GeoPoint], dem: DemGrid, *, slope: np.ndarray) -> list[ProfilePoint]:
+def _sample_path(path: list[GeoPoint], dem: DemGrid, *, slope: np.ndarray,
+                 offset: float, part_index: int | None) -> list[ProfilePoint]:
     if not path:
         return []
     if len(path) == 1:
@@ -867,14 +950,14 @@ def _sample_path(path: list[GeoPoint], dem: DemGrid, *, slope: np.ndarray) -> li
             ProfilePoint(
                 lon=point.lon,
                 lat=point.lat,
-                distance_m=0.0,
+                distance_m=offset,
                 elevation_m=elev,
                 slope_deg=_sample_grid(slope, dem, point.lon, point.lat),
+                part_index=part_index,
             )
         ]
     step_m = max(0.5 * dem.resolution_m(), 1.0)
     samples: list[ProfilePoint] = []
-    offset = 0.0
     for start, end in zip(path, path[1:], strict=False):
         _az, _back, dist_m = _GEOD.inv(start.lon, start.lat, end.lon, end.lat)
         dist_m = float(dist_m)
@@ -909,6 +992,7 @@ def _sample_path(path: list[GeoPoint], dem: DemGrid, *, slope: np.ndarray) -> li
                     distance_m=offset + d_seg,
                     elevation_m=elev,
                     slope_deg=_sample_grid(slope, dem, lon, lat),
+                    part_index=part_index,
                 )
             )
         offset += dist_m
@@ -990,9 +1074,13 @@ def _bbox_from_path(path: list[GeoPoint]) -> BBox | None:
     )
 
 def _bbox_from_center(center: GeoPoint, radius_m: int) -> BBox:
-    lat_delta = radius_m / _METERS_PER_DEG_LAT
+    # A lower bound on the WGS84 radii of curvature gives a conservative search box.
+    angle = radius_m / 6_335_439
+    lat_delta = math.degrees(angle)
     cos_lat = math.cos(math.radians(center.lat))
-    lon_delta = radius_m / (_METERS_PER_DEG_LAT * max(abs(cos_lat), 1e-6))
+    lon_delta = 180.0 if abs(center.lat) + lat_delta >= 90 else math.degrees(
+        math.asin(min(1.0, math.sin(angle) / cos_lat))
+    )
     return BBox(
         west=max(-180.0, center.lon - lon_delta),
         south=max(-90.0, center.lat - lat_delta),
@@ -1092,60 +1180,34 @@ def _transform_from_bounds(
 def _load_geotiff(path: Path) -> DemGrid:
     try:
         import rasterio
-        from rasterio.transform import Affine
     except ImportError as exc:
         raise EngineUnavailableError("读取 GeoTIFF 需要 rasterio") from exc
     try:
         with retry_file_busy(rasterio.open, path) as src:
-            values = np.asarray(src.read(1), dtype=float)
-            affine: Affine = src.transform
-            nodata = src.nodata
-            src_crs = src.crs
+            return _dem_from_raster(src, dataset=path.stem, kind=_KIND_DEM)
+    except ElevationUnitError as exc:
+        raise EngineUnavailableError(str(exc)) from exc
     except Exception as exc:
         raise EngineUnavailableError(f"无法读取地形栅格: {path}") from exc
-    return _dem_from_raster(values, affine, nodata=nodata, src_crs=src_crs, dataset=path.stem)
 
 def _load_geotiff_bytes(payload: bytes, *, dataset: str, kind: str) -> DemGrid:
     try:
         from rasterio.io import MemoryFile
-        from rasterio.transform import Affine
     except ImportError as exc:
         raise EngineUnavailableError("读取 GeoTIFF 需要 rasterio") from exc
     try:
         with MemoryFile(payload) as memfile, memfile.open() as src:
-            values = np.asarray(src.read(1), dtype=float)
-            affine: Affine = src.transform
-            nodata = src.nodata
-            src_crs = src.crs
+            return _dem_from_raster(src, dataset=dataset, kind=kind)
+    except ElevationUnitError as exc:
+        raise EngineUnavailableError(str(exc)) from exc
     except Exception as exc:
         raise EngineUnavailableError("无法解析 OpenTopography GeoTIFF") from exc
-    grid = _dem_from_raster(values, affine, nodata=nodata, src_crs=src_crs, dataset=dataset)
-    grid.kind = kind
-    return grid
 
-def _dem_from_raster(
-    values: np.ndarray,
-    affine: Any,
-    *,
-    nodata: Any,
-    src_crs: Any,
-    dataset: str,
-) -> DemGrid:
-    to_raster: Callable[[float, float], tuple[float, float]] | None = None
-    crs_label = _CRS_WGS84
-    if src_crs is not None and not src_crs.is_geographic:
-        transformer = Transformer.from_crs("EPSG:4326", src_crs, always_xy=True)
-
-        def _project(lon: float, lat: float) -> tuple[float, float]:
-            east, north = transformer.transform(lon, lat)
-            return float(east), float(north)
-
-        to_raster = _project
-        crs_label = str(src_crs)
-    elif src_crs is not None:
-        crs_label = str(src_crs)
+def _dem_from_raster(src: Any, *, dataset: str, kind: str) -> DemGrid:
+    affine = src.transform
+    crs_label = str(src.crs) if src.crs is not None else _CRS_WGS84
     return DemGrid(
-        values=values,
+        values=read_elevations(src),
         transform=(
             float(affine.a),
             float(affine.b),
@@ -1154,11 +1216,10 @@ def _dem_from_raster(
             float(affine.e),
             float(affine.f),
         ),
-        kind=_KIND_DEM,
-        crs=crs_label.lower() if crs_label else _CRS_WGS84,
-        nodata=float(nodata) if nodata is not None else None,
+        kind=kind,
+        crs=crs_label.lower() if crs_label.upper().startswith("EPSG:") else crs_label,
+        nodata=np.nan,
         dataset=dataset,
-        to_raster=to_raster,
     )
 
 def _world_to_pixel(
@@ -1176,18 +1237,29 @@ def _world_to_pixel(
     row = (-d * dx + a * dy) / det
     return col, row
 
-def _center_from_mapping(raw: dict[str, Any]) -> GeoPoint | None:
+def _input_crs(raw: dict[str, Any], inherited: str = _CRS_WGS84) -> str:
+    tag = raw.get("crs", raw.get("datum", inherited))
+    if isinstance(tag, dict) and isinstance(tag.get("properties"), dict):
+        tag = tag["properties"].get("name") or tag
+    crs = normalize_crs_tag(tag)
+    if crs not in {_CRS_WGS84, CRS_GCJ02}:
+        raise TerrainInputError(f"地形查询坐标系无法识别或不受支持: {tag}", "invalid_input")
+    return crs
+
+def _center_from_mapping(raw: dict[str, Any], crs: str = _CRS_WGS84) -> GeoPoint | None:
+    crs = _input_crs(raw, crs)
     lat = _as_float(raw.get("lat", raw.get("latitude")))
     lon = _as_float(raw.get("lon", raw.get("lng", raw.get("longitude"))))
     nested = raw.get("center")
     if isinstance(nested, dict) and (lat is None or lon is None):
+        crs = _input_crs(nested, crs)
         lat = _as_float(nested.get("lat", nested.get("latitude")))
         lon = _as_float(nested.get("lon", nested.get("lng", nested.get("longitude"))))
     if lat is None or lon is None:
         return None
     if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
         return None
-    return GeoPoint(lon=lon, lat=lat)
+    return GeoPoint(*to_wgs84(lon, lat, crs))
 
 def _bbox_from_mapping(raw: dict[str, Any]) -> BBox | None:
     bbox = raw.get("bbox")
@@ -1229,14 +1301,14 @@ def _validated_bbox(west: float, south: float, east: float, north: float) -> BBo
         south, north = north, south
     return BBox(west=west, south=south, east=east, north=north)
 
-def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
+def _polygon_from_points(raw: Any, crs: str = _CRS_WGS84) -> tuple[tuple[float, float], ...] | None:
     if not isinstance(raw, (list, tuple)) or len(raw) < 3:
         return None
     if raw and isinstance(raw[0], (list, tuple)) and len(raw[0]) >= 1 and isinstance(raw[0][0], (list, tuple)):
         raw = raw[0]
     points: list[tuple[float, float]] = []
     for item in raw:
-        point = _parse_point(item)
+        point = _parse_point(item, crs)
         if point is None:
             return None
         points.append((point.lon, point.lat))
@@ -1244,51 +1316,51 @@ def _polygon_from_points(raw: Any) -> tuple[tuple[float, float], ...] | None:
         return None
     return tuple(points)
 
-def _points_from_text(raw: str) -> list[GeoPoint]:
+def _points_from_text(raw: str, crs: str = _CRS_WGS84) -> list[GeoPoint]:
     text = raw.strip()
     if not text:
         return []
     if ";" in text or "|" in text:
         chunks = [part for part in re.split(r"[;|]+", text) if part.strip()]
-        points = [_parse_coordinate_text(part) for part in chunks]
+        points = [_parse_coordinate_text(part, crs) for part in chunks]
         if all(item is not None for item in points):
             return [item for item in points if item is not None]
     parts = [part for part in _COORD_SPLIT_RE.split(text) if part]
     if len(parts) >= 4 and len(parts) % 2 == 0:
         points: list[GeoPoint] = []
         for index in range(0, len(parts), 2):
-            point = _point_from_pair(parts[index], parts[index + 1])
+            point = _point_from_pair(parts[index], parts[index + 1], crs)
             if point is None:
                 return []
             points.append(point)
         return points
-    point = _parse_coordinate_text(text)
+    point = _parse_coordinate_text(text, crs)
     return [point] if point is not None else []
 
-def _require_point(raw: Any, *, field: str) -> GeoPoint:
-    point = _parse_point(raw)
+def _require_point(raw: Any, *, field: str, crs: str = _CRS_WGS84) -> GeoPoint:
+    point = _parse_point(raw, crs)
     if point is None:
         raise TerrainInputError(f"{field} 必须是真实坐标点", "invalid_input")
     return point
 
-def _parse_point(raw: Any) -> GeoPoint | None:
+def _parse_point(raw: Any, crs: str = _CRS_WGS84) -> GeoPoint | None:
     if isinstance(raw, GeoPoint):
         return raw
     if isinstance(raw, str):
-        return _parse_coordinate_text(raw)
+        return _parse_coordinate_text(raw, crs)
     if isinstance(raw, (list, tuple)) and len(raw) >= 2:
-        return _point_from_pair(raw[0], raw[1])
+        return _point_from_pair(raw[0], raw[1], crs)
     if isinstance(raw, dict):
-        return _center_from_mapping(raw)
+        return _center_from_mapping(raw, crs)
     return None
 
-def _parse_coordinate_text(raw: str) -> GeoPoint | None:
+def _parse_coordinate_text(raw: str, crs: str = _CRS_WGS84) -> GeoPoint | None:
     parts = [part for part in _COORD_SPLIT_RE.split(raw.strip()) if part]
     if len(parts) != 2:
         return None
-    return _point_from_pair(parts[0], parts[1])
+    return _point_from_pair(parts[0], parts[1], crs)
 
-def _point_from_pair(first: Any, second: Any) -> GeoPoint | None:
+def _point_from_pair(first: Any, second: Any, crs: str = _CRS_WGS84) -> GeoPoint | None:
     a = _as_float(first)
     b = _as_float(second)
     if a is None or b is None:
@@ -1301,7 +1373,7 @@ def _point_from_pair(first: Any, second: Any) -> GeoPoint | None:
         lon, lat = a, b
     if not -90.0 <= lat <= 90.0 or not -180.0 <= lon <= 180.0:
         return None
-    return GeoPoint(lon=lon, lat=lat)
+    return GeoPoint(*to_wgs84(lon, lat, crs))
 
 def _bbox_applied(bbox: BBox) -> dict[str, float]:
     return {"west": bbox.west, "south": bbox.south, "east": bbox.east, "north": bbox.north}
@@ -1319,9 +1391,19 @@ def _normalize_kind(raw: Any) -> str:
         return _KIND_DSM
     return _KIND_UNKNOWN
 
-def _crs_is_geographic(crs: str) -> bool:
-    text = crs.strip().lower()
-    return text in {_CRS_WGS84, "epsg:4326", "4326", "crs84"} or "4326" in text
+@lru_cache(maxsize=32)
+def _raster_crs(crs: str) -> CRS:
+    try:
+        return CRS.from_user_input("EPSG:4326" if crs.lower() in {_CRS_WGS84, "crs84"} else crs)
+    except ProjError as exc:
+        raise TerrainInputError(f"无法识别地形栅格 CRS: {crs}", "invalid_input") from exc
+
+@lru_cache(maxsize=32)
+def _raster_transformer(crs: str) -> Transformer | None:
+    raster = _raster_crs(crs)
+    if raster.equals(_raster_crs(_CRS_WGS84), ignore_axis_order=True):
+        return None
+    return Transformer.from_crs("EPSG:4326", raster, always_xy=True)
 
 def _crs_of(raw: dict[str, Any]) -> str | None:
     value = raw.get("crs", raw.get("datum"))
@@ -1343,17 +1425,6 @@ def _unwrap_previous(raw: Any) -> Any:
     ):
         return raw["result"]
     return raw
-
-def _finite_elev(value: Any, nodata: float | None) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(number):
-        return None
-    if nodata is not None and math.isclose(number, nodata, rel_tol=0.0, abs_tol=1e-6):
-        return None
-    return number
 
 def _looks_like_raster_path(raw: str) -> bool:
     suffix = Path(raw).suffix.lower()

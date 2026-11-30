@@ -257,7 +257,7 @@ export function toPublicTool(item, completed, redact) {
     const texts = item.result?.content?.filter(x => x.type === 'text').map(x => x.text) || [];
     if (texts[0]) payload = JSON.parse(texts[0]);
   } catch {}
-  const failed = item.status === 'failed' || item.error || payload?.ok === false;
+  const failed = item.status === 'failed' || item.error || item.result?.isError === true || payload?.ok === false;
   const restriction = payload?.result?.restriction;
   const restricted = restriction ? diagnosticCode(restriction, redact) ?? 'unknown' : null;
   const rows = payload?.result?.results;
@@ -287,6 +287,14 @@ export function toPublicTool(item, completed, redact) {
   const comparisonId = item.tool === 'web_page_read__open_result' ? payload?.artifacts?.screenshot : payload?.result?.image_id;
   const comparisonTool = ['streetview_query__capture','satellite_imagery_query__retrieve','web_page_read__open_result'].includes(item.tool);
   const coverage=payload?.result?.coverage;
+  const satelliteQuery = ['satellite_imagery_query__retrieve', 'satellite_imagery_query__change_time'].includes(item.tool);
+  const previewStatus = satelliteQuery ? payload?.result?.preview_status : null;
+  let satelliteSummary = '';
+  if (satelliteQuery && !failed && !frames) {
+    if (previewStatus === 'no_valid_pixels') satelliteSummary = '卫星目录命中影像，查询范围内没有可确认来自所选场景且通过质量筛选的有效像元。';
+    else if (coverage === false) satelliteSummary = '卫星目录未找到符合本次条件的影像。';
+    else if (coverage === true) satelliteSummary = '卫星目录命中影像，本次未交付预览图。';
+  }
   const spatialCoverage = payload?.result?.spatial_coverage;
   const noCoverage = spatialCoverage === true
     ? '本次所查范围有街景，未发现符合指定日期的影像'
@@ -299,6 +307,7 @@ export function toPublicTool(item, completed, redact) {
     ...(Object.keys(diagnostics).length ? {diagnostics} : {}),
     ...(completed && !failed && restricted ? {restriction:restricted} : {}),
     ...(completed && !failed && typeof coverage === 'boolean' ? {coverage} : {}),
+    ...(completed && !failed && ['available', 'no_valid_pixels', 'no_scene'].includes(previewStatus) ? {previewStatus} : {}),
     ...(completed && !failed && typeof spatialCoverage === 'boolean' ? {spatialCoverage} : {}),
     ...(completed && !failed && candidates !== null ? {candidateCount:candidates} : {}),
     ...(roads !== null ? {roadGeometryCount:roads} : {}),
@@ -308,7 +317,7 @@ export function toPublicTool(item, completed, redact) {
     ...(completed && !failed && ['maps','web','lens'].includes(budget?.service)
       ? {serpapiBudget:{service:budget.service,attempt:budget.attempt,cacheHit:budget.cache_hit === true}} : {}),
     purpose: redact(item.arguments?.purpose || '').slice(0, 600),
-    summary: redact(!completed ? '正在调用真实 MCP 工具' : pageSummary || (failed ? payload?.error || item.error?.message || '工具未返回有效结果' : restricted ? `页面受限（${restricted}），未取得可用于核验的正文` : candidates===0 ? '查询完成，但没有匹配结果；不能作为支持候选的证据' : coverage===false ? noCoverage : frames ? `已向 Agent 交付 ${frames} 张实际图像，仍需核验是否匹配目标` : coverage===true ? '已发现街景影像；尚需截图取得实际画面' : '已取得工具返回，交由 Agent 核验')).slice(0, 1000),
+    summary: redact(!completed ? '正在调用真实 MCP 工具' : pageSummary || satelliteSummary || (failed ? payload?.error || item.error?.message || '工具未返回有效结果' : restricted ? `页面受限（${restricted}），未取得可用于核验的正文` : candidates===0 ? '查询完成，但没有匹配结果；不能作为支持候选的证据' : coverage===false ? noCoverage : frames ? `已向 Agent 交付 ${frames} 张实际图像，仍需核验是否匹配目标` : coverage===true ? '已发现街景影像；尚需截图取得实际画面' : '已取得工具返回，交由 Agent 核验')).slice(0, 1000),
     durationMs: item.durationMs ?? null };
 }
 

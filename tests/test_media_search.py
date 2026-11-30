@@ -29,6 +29,33 @@ class FakeMediaProvider:
         return self.payload
 
 
+def test_media_handles_survive_other_steps_later_searches_and_restore():
+    from tool.video_frame_extract._extract import _lookup_previous_media
+    payload = _sample_videos()
+    provider = FakeMediaProvider(payload)
+    ctx = RuntimeContext()
+    first = _search(operation="video_search", ctx=ctx, provider=provider).result["results"][0]
+    assert first["result_id"] == "ms_1"
+    ctx.previous_tool_result = {"frames": []}
+    assert _lookup_previous_media("ms_1", ctx) == first["source_url"]
+    payload["results"][0].update(media_id="File:Second.webm", source_url="https://example.org/second.webm")
+    second = _search(operation="video_search", ctx=ctx, provider=provider).result["results"][0]
+    assert second["result_id"] == "ms_2"
+    assert _lookup_previous_media("ms_2", ctx) == second["source_url"]
+    assert _lookup_previous_media("ms_1", ctx) == first["source_url"]
+    assert _lookup_previous_media(first["media_id"], ctx) == first["source_url"]
+    restored = RuntimeContext(previous_tool_result={"results": [first]})
+    assert _search(operation="video_search", ctx=restored, provider=provider).result["results"][0]["result_id"] == "ms_2"
+    assert _lookup_previous_media("ms_1", restored) == first["source_url"]
+
+
+def test_media_area_uses_dateline_midpoint_and_actual_arc_width():
+    geo = search_mod._parse_area([179.99, -17.01, -179.99, -16.99]).geo
+    assert abs(geo.lon) == 180 and geo.lat == -17
+    assert 1400 <= geo.radius_m <= 1600
+    assert search_mod._parse_area({"west":195,"east":196,"south":0,"north":1}).geo is None
+
+
 def _sample_hits() -> dict[str, Any]:
     return {
         "results": [
@@ -233,6 +260,21 @@ def test_unparsed_time_range_is_recorded_not_fatal() -> None:
     assert "time_range" not in observation.result["applied"]
     assert observation.result["applied"]["unsupported"]["time_range"] == "最早可用"
     assert len(observation.result["results"]) == 3
+
+
+def test_capture_month_uses_calendar_bounds_for_month_and_day_queries():
+    payload = _sample_hits()
+    for row, stamp in zip(payload["results"], ["2020-02", "2020-07", "2020-13"]):
+        row["captured_at"] = stamp
+    provider = FakeMediaProvider(payload)
+    for window, dates in [
+        ("2020-02", ["2020-02"]),
+        ("2020-02-29", ["2020-02"]),
+        ({"start": "2020-03", "end": "2020-07"}, ["2020-07"]),
+        ("2020", ["2020-02", "2020-07"]),
+    ]:
+        obs = _search(inputs={"time_range": window}, provider=provider)
+        assert obs.ok and [row["captured_at"] for row in obs.result["results"]] == dates
 
 
 def test_video_search_uses_video_kind() -> None:

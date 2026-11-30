@@ -8,6 +8,7 @@ from io import BytesIO
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 from PIL import Image
 
 from tool import execute
@@ -66,6 +67,9 @@ def _sample_series(request: SeriesRequest) -> dict[str, Any]:
     for name in request.daily:
         if name == "precipitation_sum":
             daily[name] = [0.0 if index % 2 else 3.2 for index in range(days)]
+            daily_units[name] = "mm"
+        elif name == "rain_sum":
+            daily[name] = [0.0 if index % 2 or index % 3 == 0 else 3.2 for index in range(days)]
             daily_units[name] = "mm"
         elif name == "snowfall_sum":
             daily[name] = [0.0 if index % 3 else 1.5 for index in range(days)]
@@ -229,7 +233,7 @@ def test_weather_default_only_hits_timeseries() -> None:
     assert layers.calls == []
     block = observation.result["series"]
     assert block["provider"] == "open-meteo"
-    assert block["data_source"] == "ERA5"
+    assert block["data_source"] == "Open-Meteo Archive"
     assert block["data_type"] == "reanalysis_grid"
     assert block["evidence_kind"] == "time_series"
     assert "temperature_2m_mean" in block["values"]
@@ -240,6 +244,35 @@ def test_weather_default_only_hits_timeseries() -> None:
     assert "confirmed_location" not in keys
     assert "raw_content" not in keys
     assert any("再分析格点" in item for item in observation.result["assumptions"])
+
+
+def test_rain_snow_and_total_filters_use_distinct_columns() -> None:
+    ctx = RuntimeContext()
+    series = FakeTimeseriesProvider({"daily": {
+        "time": ["2020-01-01", "2020-01-02", "2020-01-03"],
+        "rain_sum": [0, 4, 0], "precipitation_sum": [6, 4, 0], "snowfall_sum": [4.2, 0, 0],
+    }})
+    source = _call("weather", inputs={"variables": ["rain_sum", "降雨", "总降水量", "降雪量"]}, timeseries=series, ctx=ctx)
+    assert source.ok
+    assert series.calls[0].daily == ("rain_sum", "precipitation_sum", "snowfall_sum")
+    for variable, days in [
+        ("雨量", ["2020-01-02"]), ("rainfall", ["2020-01-02"]),
+        ("precipitation_sum", ["2020-01-01", "2020-01-02"]), ("降雪", ["2020-01-01"]),
+    ]:
+        refined = _call("refine_range", inputs={"source_result": source.session, "condition": f"{variable} > 0"}, ctx=ctx)
+        assert refined.ok and refined.result["matched_dates"] == days
+
+
+def test_legacy_precipitation_does_not_supply_rain_or_verified_model() -> None:
+    source = {"series": {"values": {"precipitation_sum": [6]}, "times": ["2020-01-01"],
+                         "provider": "open-meteo", "data_source": "ERA5"}}
+    failed = _call("refine_range", inputs={"source_result": source, "area": None, "condition": "rain > 0"})
+    assert failed.error_code == "invalid_input"
+    assert "rain_sum" in failed.error
+    total = _call("refine_range", inputs={"source_result": source, "area": None, "condition": "降水 > 0"})
+    assert total.ok and total.result["matched_dates"] == ["2020-01-01"]
+    assert total.result["series"]["data_source"] == "Open-Meteo Archive"
+    assert "model_selection" not in total.result["series"]
 
 
 def test_cloud_cover_default_hits_both_backends() -> None:
@@ -278,6 +311,31 @@ def test_open_meteo_provider_skips_gibs() -> None:
     assert "layers" not in observation.result
 
 
+@pytest.mark.parametrize(("provider", "variables"), [
+    ("open-meteo", ["snow_cover_fraction"]),
+    ("gibs", ["precipitation_sum"]),
+    ("gibs", ["cloud_cover", "precipitation_sum"]),
+    ("open-meteo", ["snow_depth", "snow_cover_fraction"]),
+])
+def test_incompatible_explicit_variables_fail_before_provider_calls(provider, variables):
+    series, layers = FakeTimeseriesProvider(), FakeLayerProvider()
+    obs = _call("weather", inputs={"provider": provider, "variables": variables}, timeseries=series, layers=layers)
+    assert not obs.ok and obs.error_code == "invalid_input"
+    assert not series.calls and not layers.calls
+
+
+def test_weather_automatically_acquires_the_backends_for_explicit_variables():
+    obs = _call("weather", inputs={"variables": ["precipitation_sum", "snow_cover_fraction"]})
+    assert obs.ok and "precipitation_sum" in obs.result["series"]["values"]
+    assert [layer["variable_kind"] for layer in obs.result["layers"]] == ["snow_cover_fraction"]
+
+
+def test_implicit_snow_defaults_are_limited_to_selected_provider():
+    obs = _call("snow_cover", inputs={"provider": "gibs"})
+    assert obs.ok and obs.result["applied"]["variables"] == ["snow_cover_fraction"]
+    assert obs.result["applied"]["backends"] == {"timeseries": False, "layers": True}
+
+
 def test_snow_cover_keeps_depth_and_ndsi_separate() -> None:
     series = FakeTimeseriesProvider()
     layers = FakeLayerProvider()
@@ -297,7 +355,12 @@ def test_snow_cover_keeps_depth_and_ndsi_separate() -> None:
     assert any("积雪深度" in item for item in observation.result["assumptions"])
 
 
-def test_refine_range_filters_dates_without_network() -> None:
+@pytest.mark.parametrize("condition", [
+    "precipitation_sum > 0",
+    {"variable": "precipitation_sum", "op": ">", "value": 0, "threshold": 1000},
+    {"variable": "precipitation_sum", "op": ">", "threshold": 0},
+])
+def test_refine_range_filters_dates_without_network(condition: Any) -> None:
     series = FakeTimeseriesProvider()
     layers = FakeLayerProvider()
     ctx = RuntimeContext()
@@ -313,7 +376,7 @@ def test_refine_range_filters_dates_without_network() -> None:
         inputs={
             "source_result": opened.session,
             "time_range": "2020-01-01/2020-01-03",
-            "condition": "precipitation_sum > 0",
+            "condition": condition,
         },
         ctx=ctx,
     )
@@ -321,12 +384,78 @@ def test_refine_range_filters_dates_without_network() -> None:
     assert refined.result is not None
     assert len(series.calls) == series_calls
     assert len(layers.calls) == layer_calls
-    assert refined.result["matched_dates"]
+    assert refined.result["matched_dates"] == ["2020-01-01", "2020-01-03"]
     assert all(
         value is None or value > 0
         for value in refined.result["series"]["values"]["precipitation_sum"]
     )
     assert any("不下" in item for item in refined.result["assumptions"])
+
+
+def test_snowfall_filter_requires_falling_snow_measurements():
+    ctx = RuntimeContext()
+    source = _call("weather", inputs={"variables": ["snow_depth"]}, ctx=ctx)
+    assert source.ok
+    result = _call("refine_range", inputs={"source_result": source.session, "condition": "snowfall_sum > 0"}, ctx=ctx)
+    assert not result.ok and result.error_code == "invalid_input"
+    assert "snowfall_sum" in result.error
+    depth = _call("refine_range", inputs={"source_result": source.session, "condition": "snow_depth > 0"}, ctx=ctx)
+    assert depth.ok and depth.result["matched_dates"] == ["2020-01-02", "2020-01-03"]
+
+
+@pytest.mark.parametrize("area", [
+    {"bbox": [179, -17, -179, -16]},
+    {"polygon": [[-179, -17], [179, -17], [179, -16], [-179, -16]]},
+])
+def test_dateline_area_queries_and_refines_its_own_series(area):
+    provider = FakeTimeseriesProvider()
+    ctx = RuntimeContext()
+    source = _call("weather", inputs={"area": area}, timeseries=provider, ctx=ctx)
+    assert source.ok and abs(provider.calls[0].longitude) == 180 and provider.calls[0].latitude == -16.5
+    keep = _call("refine_range", inputs={"source_result": source.session, "area": area}, ctx=ctx)
+    assert keep.ok
+    outside = _call("refine_range", inputs={"source_result": source.session, "area": {"bbox": [-1, -17, 1, -16]}}, ctx=ctx)
+    assert not outside.ok and outside.error_code == "area_mismatch"
+
+
+@pytest.mark.parametrize("west", [10, 179])
+def test_concave_polygon_samples_inside_its_own_area(west):
+    ring = [[(west + x + 180) % 360 - 180, y] for x, y in
+            [(0,0),(2,0),(2,.25),(.25,.25),(.25,2),(0,2)]]
+    area = {"polygon":ring}
+    ctx = RuntimeContext()
+    provider = FakeTimeseriesProvider()
+    source = _call("weather", inputs={"area":area}, ctx=ctx, timeseries=provider)
+    assert source.ok
+    x = (provider.calls[0].longitude - west) % 360
+    y = provider.calls[0].latitude
+    assert 0 < x < 2 and 0 < y < 2 and min(x, y) < .25
+    refined = _call("refine_range", inputs={"area":area, "source_result":source.session}, ctx=ctx)
+    assert refined.ok and refined.result["location"] == source.result["location"]
+    assert len(provider.calls) == 1
+
+
+def test_gibs_stitches_dateline_at_relative_pixel_width(monkeypatch):
+    boxes = []
+    def tile(url, **kwargs):
+        params = parse_qs(urlparse(url).query)
+        south, west, north, east = map(float, params["BBOX"][0].split(","))
+        w, h = int(params["WIDTH"][0]), int(params["HEIGHT"][0])
+        boxes.append((west, east, w))
+        color = "red" if west > 0 else "blue"
+        stream = BytesIO()
+        Image.new("RGB", (w, h), color).save(stream, "PNG")
+        return stream.getvalue()
+    monkeypatch.setattr(archive_mod, "_http_bytes", tile)
+    provider = archive_mod.NasaGibsWmsProvider(endpoint="https://example.test", timeout_sec=10,
+                                                user_agent="tests", width=30, height=8)
+    data = provider.fetch_map(LayerFetchRequest(bbox=archive_mod.BBox(178, -17, -179, -16), layer="snow",
+                                                time=archive_mod.date(2020, 1, 1), width=30, height=8))
+    assert boxes == [(178, 180, 20), (-180, -179, 10)]
+    with Image.open(BytesIO(data)) as image:
+        assert image.size == (30, 8)
+        assert image.getpixel((19, 0)) == (255, 0, 0, 255)
+        assert image.getpixel((20, 0)) == (0, 0, 255, 255)
 
 
 def test_refine_range_no_match_is_ok_empty() -> None:
@@ -349,6 +478,70 @@ def test_refine_range_no_match_is_ok_empty() -> None:
     assert refined.result is not None
     assert refined.result["matched_dates"] == []
     assert refined.result["series"]["times"] == []
+
+
+@pytest.mark.parametrize(("area", "accepted"), [
+    ({"lon": 13.4, "lat": 52.5}, True),
+    ({"lon": 13.4001, "lat": 52.5, "radius_m": 100}, True),
+    ({"bbox": [13.39, 52.49, 13.41, 52.51]}, True),
+    ({"polygon": [[13.4, 52.5], [13.41, 52.5], [13.4, 52.51]]}, True),
+    ({"lon": 139.7, "lat": 35.7}, False),
+    ({"bbox":[139.6,35.6,139.8,35.8]}, False),
+    ("Tokyo", False),
+])
+def test_refine_area_must_contain_series_point(area, accepted):
+    ctx = RuntimeContext()
+    provider = FakeTimeseriesProvider()
+    source = _call("weather", inputs={"area":{"lon":13.4,"lat":52.5}}, timeseries=provider, ctx=ctx)
+    assert source.ok
+    result = _call("refine_range", inputs={"area":area, "source_result":source.session}, ctx=ctx)
+    assert result.ok == accepted and len(provider.calls) == 1
+    if accepted:
+        assert result.result["location"] == source.result["location"]
+    else:
+        assert result.error_code == "area_mismatch" and result.result is None
+
+
+@pytest.mark.parametrize("variables", [["precipitation_sum", "visibility"], ["visibility", "precipitation_sum"]])
+def test_short_mixed_query_preserves_daily_rain_and_aggregates_visibility(variables):
+    day = "2024-03-20"
+    provider = FakeTimeseriesProvider({
+        "daily": {"time": [day], "precipitation_sum": [12]},
+        "hourly": {"time": [f"{day}T{hour:02d}:00" for hour in range(24)],
+                   "precipitation": [1] * 12 + [0] * 12, "visibility": [500] * 12 + [1500] * 12},
+    })
+    ctx = RuntimeContext()
+    result = _call("weather", inputs={"variables": variables, "time_range": day}, timeseries=provider, ctx=ctx)
+    assert result.ok
+    assert provider.calls[0].daily == ("precipitation_sum",)
+    assert provider.calls[0].hourly == ("visibility",)
+    series = result.result["series"]
+    assert series["times"] == [day]
+    assert series["values"] == {"precipitation_sum": [12], "visibility": [1000]}
+    selected = execute("weather_archive_query", "refine_range", purpose="筛选雨量",
+                       inputs={"source_result": result.session, "time_range": day, "condition": "precipitation_sum > 10"}, ctx=ctx)
+    assert selected.ok and selected.result["matched_dates"] == [day]
+    visibility = _call("weather", inputs={"variables": ["visibility"], "time_range": day}, timeseries=provider)
+    assert visibility.result["series"]["time_step"] == "hour"
+    assert len(visibility.result["series"]["times"]) == 24
+
+
+def test_daily_wind_maximum_matches_when_also_requesting_visibility():
+    dates = [f"2020-01-{day:02d}" for day in range(1, 16)]
+    provider = FakeTimeseriesProvider({
+        "daily": {"time": dates, "wind_speed_10m_max":[24]*15},
+        "hourly": {"time":[f"{day}T{hour:02d}:00" for day in dates for hour in range(24)],
+                   "wind_speed_10m":([24]+[0]*23)*15, "visibility":[10000]*360},
+    })
+    for variables in [["wind"], ["visibility", "wind"]]:
+        ctx = RuntimeContext()
+        window = "2020-01-01/2020-01-15"
+        result = _call("weather", inputs={"variables":variables,"time_range":window}, timeseries=provider, ctx=ctx)
+        assert result.ok and result.result["series"]["values"]["wind_speed_10m"] == [24]*15
+        assert provider.calls[-1].daily == ("wind_speed_10m_max",)
+        refined = execute("weather_archive_query", "refine_range", purpose="筛选有风日期", ctx=ctx,
+                          inputs={"source_result":result.session, "time_range":window, "condition":"wind_speed_10m > 10"})
+        assert refined.ok and refined.result["matched_dates"] == dates
 
 
 def test_refine_range_rejects_natural_language_source() -> None:
@@ -386,7 +579,11 @@ def test_allow_real_api_false_without_injection_is_unavailable() -> None:
     assert observation.error_code == "engine_unavailable"
 
 
-def test_openmeteo_http_query_shape(monkeypatch: Any) -> None:
+@pytest.mark.parametrize("provider, configured_model, selected_model", [
+    ("open-meteo", None, "best_match"), ("open-meteo", "era5_land", "era5_land"),
+    ("ERA5", "era5_land", "era5"), ("era5-land", None, "era5_land"),
+])
+def test_openmeteo_http_query_shape(monkeypatch: Any, provider, configured_model, selected_model) -> None:
     calls: list[str] = []
 
     def fake_urlopen(request: Any, timeout: float | None = None) -> _FakeHttpResponse:
@@ -409,6 +606,10 @@ def test_openmeteo_http_query_shape(monkeypatch: Any) -> None:
         return _FakeHttpResponse(json.dumps(body).encode("utf-8"))
 
     monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    endpoint = "https://archive-api.open-meteo.com/v1/archive"
+    if configured_model:
+        endpoint += "?models=" + configured_model
+    monkeypatch.setenv("WEATHER_ARCHIVE_OPENMETEO_ENDPOINT", endpoint)
     monkeypatch.setattr(archive_mod.urllib.request, "urlopen", fake_urlopen)
     observation = execute(
         "weather_archive_query",
@@ -417,7 +618,7 @@ def test_openmeteo_http_query_shape(monkeypatch: Any) -> None:
         inputs={
             "area": {"bbox": [113.5, 34.7, 113.8, 34.9]},
             "time_range": "2020-01-01",
-            "provider": "open-meteo",
+            "provider": provider,
         },
         ctx=RuntimeContext(),
     )
@@ -430,6 +631,8 @@ def test_openmeteo_http_query_shape(monkeypatch: Any) -> None:
     assert "longitude" in params
     assert params["start_date"] == ["2020-01-01"]
     assert "temperature_2m_mean" in params["daily"][0]
+    assert params.get("models", ["best_match"]) == [selected_model]
+    assert observation.result["series"]["model_selection"] == selected_model
 
 
 def test_gibs_http_query_shape(monkeypatch: Any) -> None:

@@ -225,6 +225,27 @@ def test_result_id_uses_previous_source_url_and_fake_fetcher(tmp_path: Path) -> 
     assert observation.result["video"] == "ms_1"
 
 
+def test_registered_photo_is_rejected_before_download(tmp_path: Path) -> None:
+    from tool.media_search._results import register_hits
+
+    ctx = RuntimeContext()
+    hit, = register_hits([{"media_kind": "photo", "source_url": "https://example.org/photo.png"}], ctx)
+    fetcher = FakeVideoFetcher(tmp_path / "unused")
+    obs = _retrieve(inputs={"video": hit["result_id"], "timestamps": 0}, fetcher=fetcher, ctx=ctx)
+    assert not obs.ok and obs.error_code == "invalid_media_type"
+    assert not fetcher.calls
+
+
+def test_legacy_photo_with_a_video_extension_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "cached.mp4"
+    Image.new("RGB", (12, 12)).save(path, format="PNG")
+    ctx = RuntimeContext(previous_tool_result={"results": [{"result_id": "old_hit", "source_url": str(path)}]})
+    extractor = FakeFrameExtractor()
+    obs = _retrieve(inputs={"video": "old_hit", "timestamps": 0}, extractor=extractor, ctx=ctx)
+    assert not obs.ok and obs.error_code == "invalid_media_type"
+    assert not extractor.calls
+
+
 def test_unknown_result_id_is_rejected(tmp_path: Path) -> None:
     observation = _retrieve(
         inputs={"video": "ms_missing", "timestamps": 0.1},

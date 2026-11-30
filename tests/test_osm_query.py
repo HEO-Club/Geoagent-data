@@ -119,6 +119,44 @@ def test_feature_mapping_bbox_and_center_scope() -> None:
     assert '["amenity"="school"]' in center_client.calls[0]
 
 
+@pytest.mark.parametrize(("operation", "criteria"), [
+    ("query", {"tags": {"bridge": "yes"}}),
+    ("near", {"subject": "bridge", "reference": "river"}),
+    ("intersect", {"subject": "road", "reference": "river"}),
+    ("crossings", {"line": "river", "kinds": ["bridge"]}),
+    ("count", {"tags": {"bridge": "yes"}}),
+])
+def test_berlin_center_array_matches_named_coordinates_in_generated_ql(operation, criteria) -> None:
+    queries = []
+    for center in ([52.52212, 13.38799], {"lat": 52.52212, "lon": 13.38799}):
+        provider = FakeOsmQueryProvider(_sample_count() if operation == "count" else {"elements": []})
+        scope = {"center": center, "radius_m": 180}
+        args = {"area": scope} if operation == "count" else scope
+        obs = execute("osm_query", operation, purpose="Locate the same Berlin bridge",
+                      inputs={**criteria, **args}, ctx=RuntimeContext(extras={"osm_query_provider": provider}))
+        assert obs.ok, obs.error
+        assert obs.result["applied"]["center"] == {"lat": 52.52212, "lon": 13.38799, "radius_m": 180, "crs": "wgs84"}
+        assert provider.calls
+        queries.append([req.ql for req in provider.calls])
+    assert queries[0] == queries[1]
+
+
+@pytest.mark.parametrize(("scope", "spatial"), [
+    ({"center": [34.95, 113.5], "radius_m": 100}, "(around:100,34.95,113.5)"),
+    ({"center": [113.5, 34.95], "radius_m": 100}, "(around:100,34.95,113.5)"),
+    ({"center": [40.7, -74.0], "radius_m": 100}, "(around:100,40.7,-74)"),
+    ({"center": "13.38799,52.52212", "radius_m": 100}, "(around:100,52.52212,13.38799)"),
+    ({"bbox": [13.38, 52.51, 13.40, 52.53]}, "(52.51,13.38,52.53,13.4)"),
+    ({"area": {"polygon": [[13.38, 52.51], [13.40, 52.51], [13.40, 52.53]]}},
+     '(poly:"52.51 13.38 52.51 13.4 52.53 13.4")'),
+])
+def test_center_compatibility_and_longitude_first_boundaries(scope, spatial) -> None:
+    provider = FakeOsmQueryProvider()
+    obs = execute("osm_query", "query", purpose="Check coordinate ordering",
+                  inputs={**scope, "tags": {"bridge": "yes"}}, ctx=RuntimeContext(extras={"osm_query_provider": provider}))
+    assert obs.ok and spatial in provider.calls[0].ql
+
+
 def test_count_uses_real_stored_result_without_network() -> None:
     client = FakeOverpassClient()
     ctx = _ctx(client)
@@ -563,6 +601,32 @@ def test_query_normalizes_ids_tags_geometry_and_strips_forbidden() -> None:
     assert "confirmed_location" not in keys
 
 
+def test_closed_area_ways_and_road_loops_preserve_their_geometry_for_filters() -> None:
+    ring = [[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]
+    tags = [
+        {"building": "yes", "area": "yes"}, {"building": "school"}, {"highway": "residential"},
+        {"building": "yes", "area": "no"}, {"building": "yes"},
+    ]
+    elements = [
+        {"type": "way", "id": i + 1, "tags": tag, "geometry": [
+            {"lon": lon, "lat": lat} for lon, lat in (ring if i < 4 else ring[:-1])
+        ]}
+        for i, tag in enumerate(tags)
+    ]
+    observation = _query(
+        inputs={"area": None, "bbox": [0, 0, 1, 1], "tags": {"building": "*"}},
+        provider=FakeOsmQueryProvider({"elements": elements}),
+    )
+    assert observation.ok and observation.result is not None
+    assert [way["geometry"]["type"] for way in observation.result["elements"]] == [
+        "Polygon", "Polygon", "LineString", "LineString", "LineString",
+    ]
+    filtered = execute("spatial_filter", "geometry_filter", purpose="查找包含中心点的面",
+                       inputs={"source_result": observation.result, "relation": "contains", "geometry": [.5, .5]})
+    assert filtered.ok and filtered.result is not None
+    assert filtered.result["kept"] == 2
+
+
 def test_count_ignores_undeclared_overpass_ql() -> None:
     observation = execute(
         "osm_query",
@@ -611,6 +675,65 @@ def test_count_source_result_is_local_and_group_by_works() -> None:
     groups = {item["bridge"]: item["count"] for item in observation.result["groups"]}
     assert groups == {"yes": 2, "no": 1}
     assert observation.result["data_timestamp"] == "2026-09-10T00:00:00Z"
+
+
+@pytest.mark.parametrize(("payload", "total"), [
+    ({"generator": "Overpass"}, None),
+    ({"elements": []}, None),
+    ({"elements": [{"type": "count", "tags": {"total": "0"}}]}, 0),
+    ({"elements": [{"type": "count", "tags": {"ways": "2", "nodes": "1", "relations": "0"}}]}, 3),
+    ({"elements": [{"type": "count", "tags": {"ways": "2"}}]}, None),
+    ({"elements": [{"type": "count", "tags": {"total": "unknown"}}]}, None),
+    ({"elements": [{"type": "count", "tags": {"total": "0", "ways": "2", "nodes": "0", "relations": "0"}}]}, None),
+])
+def test_remote_count_requires_complete_evidence(payload, total) -> None:
+    modern = _count(provider=FakeOsmQueryProvider(payload))
+    legacy = execute("osm_query", "count", purpose="计数",
+                     inputs={"bbox": [0, 0, 1, 1], "tags": {"highway": "*"}}, ctx=_ctx(FakeOverpassClient(payload)))
+    for observed in (modern, legacy):
+        if total is None:
+            assert not observed.ok and observed.error_code == "provider_error"
+        else:
+            assert observed.ok and observed.result["count"] == total
+
+
+def test_default_provider_groups_all_tags_after_named_area_resolution() -> None:
+    provider = FakeOsmQueryProvider(_sample_elements())
+    counted = _count(inputs={"tags": {"bridge": "*"}, "group_by": ["bridge"]}, provider=provider)
+    assert counted.ok and counted.result["count"] == 2
+    assert counted.result["groups"] == [{"count": 1, "bridge": "yes"}, {"count": 1, "bridge": "no"}]
+    assert provider.calls[-1].ql.endswith(f"out tags {osm_mod._LIMIT_MAX + 1};")
+
+
+@pytest.mark.parametrize(("payload", "code"), [
+    ({"elements": [{"type": "way"}] * 4}, "needs_acquisition"),
+    ({"elements": [{"type": "count", "tags": {"total": "3"}}]}, "provider_error"),
+    ({"elements": [], "remark": "runtime error: timed out"}, "provider_error"),
+])
+def test_grouped_count_rejects_incomplete_tag_data(monkeypatch, payload, code) -> None:
+    monkeypatch.setattr(osm_mod, "_LIMIT_MAX", 3)
+    counted = _count(inputs={"group_by": "highway"}, provider=FakeOsmQueryProvider(payload))
+    assert not counted.ok and counted.error_code == code
+
+
+@pytest.mark.parametrize("persistent_store", [True, False])
+def test_count_resolves_only_the_named_osm_result(persistent_store: bool) -> None:
+    older = {"elements": [{"tags": {"highway": "residential"}}] * 2}
+    latest = {"elements": [{"tags": {"highway": "primary"}}]}
+    ctx = RuntimeContext(previous_tool_result=latest)
+    if persistent_store:
+        ctx.result_store = InMemoryResultStore()
+        result_id = ctx.result_store.put("osm_processed", older)
+    else:
+        result_id = "osm_processed_0001"
+        ctx.extras["osm_results"] = {result_id: older}
+    for reference in (result_id, {"result_id": result_id}):
+        counted = _count(inputs={"source_result": reference}, ctx=ctx)
+        assert counted.ok and counted.result["count"] == 2
+    previous = _count(inputs={"source_result": "$previous_tool_result"}, ctx=ctx)
+    assert previous.ok and previous.result["count"] == 1
+    missing = _count(inputs={"source_result": "osm_missing"}, ctx=ctx)
+    assert not missing.ok and missing.error_code == "missing_input"
 
 
 def test_count_previous_tool_result_reference() -> None:
@@ -911,6 +1034,34 @@ def test_overpass_reports_all_three_servers_when_each_is_busy(monkeypatch: Any) 
             OsmQueryRequest(ql="busy", timeout_sec=25, operation="query")
         )
     assert hosts == ["overpass-api.de", "overpass.private.coffee", "maps.mail.ru"]
+
+
+def test_near_routes_each_actual_tile_and_respects_explicit_endpoint(monkeypatch):
+    sent = []
+
+    def capture(endpoint, **kwargs):
+        sent.append(endpoint)
+        return _sample_elements()
+
+    monkeypatch.setattr(osm_mod, "_http_post_json", capture)
+    monkeypatch.setattr(osm_mod, "_load_dotenv", lambda: None)
+    monkeypatch.setenv("ALLOW_REAL_TOOL_API", "true")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_DRESEL", "true")
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", "")
+    provider = osm_mod._resolve_provider(None)
+    berlin = osm_mod.BBox(13.38, 52.51, 13.40, 52.53)
+    tokyo = osm_mod.BBox(139.75, 35.67, 139.78, 35.69)
+    antarctica = osm_mod.BBox(0, -80, 1, -79)
+    for tile in (berlin, tokyo, antarctica):
+        provider.query(OsmQueryRequest("query", 25, "near", tile_bbox=tile))
+    assert sent == [osm_mod.DRESEL_ENDPOINTS["europe"], osm_mod.DRESEL_ENDPOINTS["asia"],
+                    osm_mod._DEFAULT_ENDPOINTS[0]]
+
+    explicit = osm_mod._DEFAULT_ENDPOINTS[-1]
+    monkeypatch.setenv("OSM_QUERY_OVERPASS_ENDPOINT", explicit)
+    provider = osm_mod._resolve_provider(None)
+    provider.query(OsmQueryRequest("query", 25, "near", tile_bbox=berlin))
+    assert sent[-1] == explicit
 
 
 def test_overpass_cancellation_prevents_failover(monkeypatch: Any) -> None:

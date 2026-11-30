@@ -159,7 +159,7 @@ def execute_geocode(
                     limit=limit,
                     language=language,
                     viewbox=viewbox,
-                ):
+                )[:limit]:
                     row = dict(item)
                     row["_input_index"] = index
                     raw_rows.append(row)
